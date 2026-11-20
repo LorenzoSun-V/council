@@ -706,6 +706,18 @@ t_codex_model_selection() {
   true
 }
 
+t_default_worktree_root_next_to_repo() {
+  setup
+  unset COUNCIL_WORKTREE_ROOT
+  mk_task dw codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js'
+  c task codex .council/tasks/dw
+  assert_rc 0
+  local parent; parent=$(cd "$T" && pwd -P)
+  case "$(wt dw)" in "$parent"/council-worktrees/repo-*/dw) ;; *) fail "默认 worktree 应在项目上一级目录：$(wt dw)" ;; esac
+  assert_no_file "$HOME/council-worktrees"
+}
+
 # ---------------- 运行 ----------------
 ALL=$(declare -F | awk '{print $3}' | grep '^t_')
 pass=0 failn=0 failed=""

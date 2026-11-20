@@ -42,7 +42,6 @@ codex_model_args() { # code|design → -c model=... -c model_reasoning_effort=..
   return 0
 }
 AGY_ARGS=${COUNCIL_AGY_ARGS:-}
-WT_ROOT=${COUNCIL_WORKTREE_ROOT:-$HOME/council-worktrees}
 AGY_SETTINGS=${COUNCIL_AGY_SETTINGS:-'{"modelProvider":"gemini"}'}
 AGY_WRITE_SETTINGS=${COUNCIL_AGY_WRITE_SETTINGS:-'{"modelProvider":"gemini","permissions":{"allow":["write_file({{WORKTREE}}/)"]}}'}
 AGY_AUTH_PATTERN=${COUNCIL_AGY_AUTH_PATTERN:-'(?i)api[ _-]?key'}
@@ -191,6 +190,8 @@ else
   ROOT=$(pwd -P)
 fi
 COUNCIL_DIR="$ROOT/.council"
+# worktree 默认建在项目所在磁盘：<项目上一级目录>/council-worktrees/（不放到内置盘的 HOME 下）
+WT_ROOT=${COUNCIL_WORKTREE_ROOT:-$(dirname "$ROOT")/council-worktrees}
 COUNCIL_INIT_CMD=""
 COUNCIL_COPY_FILES=()
 load_config() {

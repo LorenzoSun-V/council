@@ -52,7 +52,7 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 | `COUNCIL_CODEX_DESIGN_MODEL` / `COUNCIL_CODEX_DESIGN_EFFORT` | 方案设计和讨论（`design`、`critique`）用的模型和推理强度 | `gpt-6.2-astra` / `max` |
 | `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数，追加在模型参数之后 | 无 |
 | `COUNCIL_CODEX_NETWORK` | 设为 `1` 时 Codex 派活允许联网 | 关 |
-| `COUNCIL_WORKTREE_ROOT` | worktree 根目录 | `~/council-worktrees` |
+| `COUNCIL_WORKTREE_ROOT` | worktree 根目录 | `<项目上一级目录>/council-worktrees`（和项目在同一块盘上） |
 | `COUNCIL_MAX_DIFF_BYTES` | 嵌进审查提示词的 diff 上限 | 200000 |
 | `COUNCIL_AGY_SETTINGS` | API key 模式只读调用时传给 `agy --settings` 的 JSON | `{"modelProvider":"gemini"}` |
 | `COUNCIL_AGY_WRITE_SETTINGS` | API key 模式派活时的 `--settings`，`{{WORKTREE}}` 替换为 worktree 真实路径 | 见下方“待核对” |
@@ -93,7 +93,7 @@ council.sh critique <目录>                 挑战 synthesis.md
   <agent>-report-r<N>.md  report-latest.md -> 最新一轮报告
   review-r<N>-<模型>.md  agy-review-prompt-r<N>.md  agy-review-r<N>.md
   .<agent>-r<N>.log  .merge.log  .excluded  .lock/
-~/council-worktrees/<仓库名>-<hash>/<id>/      worktree，分支 council/<id>
+<项目上一级目录>/council-worktrees/<仓库名>-<hash>/<id>/   worktree，分支 council/<id>
   .council-task/  task.md、feedback、agy 报告（已被 .git/info/exclude 忽略）
 ```
 
