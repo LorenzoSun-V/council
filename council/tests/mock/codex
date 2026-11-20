@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# 模拟 codex CLI。行为由环境变量控制：
+#   MOCK_STATE          状态目录（记录调用、保存 prompt）
+#   MOCK_CODEX_ACTION   在工作目录（-C）里执行的 bash 片段，模拟模型改代码
+#   MOCK_CODEX_REPORT   写入 -o 文件的内容（默认 "mock codex report"）；设为 __NONE__ 表示不写
+#   MOCK_CODEX_EXIT     退出码（默认 0）
+set -u
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+mkdir -p "$state"
+{ printf 'codex'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
+
+dir="" out="" sandbox="" sub=exec
+while [ $# -gt 0 ]; do
+  case "$1" in
+    exec) shift ;;
+    review) sub=review; shift ;;
+    -C|--cd) dir=$2; shift 2 ;;
+    -o|--output-last-message) out=$2; shift 2 ;;
+    -s|--sandbox) sandbox=$2; shift 2 ;;
+    -c|-m|--base|--commit|--title) shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+n=$(( $(cat "$state/codex.count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$state/codex.count"
+cat > "$state/codex-prompt-$n.txt"
+cp "$state/codex-prompt-$n.txt" "$state/codex-prompt-last.txt"
+echo "${sandbox:-none} $sub" > "$state/codex-mode-$n.txt"
+
+[ -n "$dir" ] && cd "$dir"
+if [ -n "${MOCK_CODEX_ACTION:-}" ]; then
+  eval "$MOCK_CODEX_ACTION"
+fi
+report=${MOCK_CODEX_REPORT-mock codex report}
+if [ -n "$out" ] && [ "$report" != "__NONE__" ]; then
+  printf '%s\n' "$report" > "$out"
+fi
+echo "codex mock done" >&2
+exit "${MOCK_CODEX_EXIT:-0}"

@@ -1,0 +1,701 @@
+#!/usr/bin/env bash
+# council.sh 的模拟 CLI 测试（第 12 节）。
+# 用法：bash tests/run.sh [测试名过滤词...]
+# 全部在临时目录里运行：临时 HOME、临时仓库、临时 worktree 根目录、模拟的 codex / agy。
+# 不会调用真实的 codex / agy，也不会读写真实的 ~/.codex、~/.gemini。
+
+set -u
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
+COUNCIL="$(cd "$TESTS_DIR/.." && pwd)/council.sh"
+MOCKS="$TESTS_DIR/mock"
+chmod +x "$MOCKS/codex" "$MOCKS/agy"
+ROOT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/council-tests.XXXXXX")
+REAL_HOME=$HOME
+
+# 清掉可能影响结果的外部变量
+for v in $(env | sed -n 's/^\(COUNCIL_[A-Z_]*\)=.*/\1/p; s/^\(GEMINI_[A-Z_]*\)=.*/\1/p; s/^\(GOOGLE_[A-Z_]*\)=.*/\1/p'); do
+  unset "$v"
+done
+export GIT_AUTHOR_NAME=tester GIT_AUTHOR_EMAIL=tester@example.com
+export GIT_COMMITTER_NAME=tester GIT_COMMITTER_EMAIL=tester@example.com
+export GIT_CONFIG_NOSYSTEM=1
+export PATH="$MOCKS:$PATH"
+export COUNCIL_CODEX_BIN="$MOCKS/codex" COUNCIL_AGY_BIN="$MOCKS/agy"
+
+# ---------------- 断言与工具 ----------------
+fail() { echo "    ✗ $*"; echo "    --- 最近输出 ---"; sed 's/^/    | /' "$T/out" 2>/dev/null | tail -n 25; exit 1; }
+ok() { :; }
+assert_eq() { [ "$1" = "$2" ] || fail "${3:-断言失败}：期望 [$2]，实际 [$1]"; }
+assert_ne() { [ "$1" != "$2" ] || fail "${3:-断言失败}：不应等于 [$2]"; }
+assert_rc() { [ "$RC" = "$1" ] || fail "退出码期望 $1，实际 $RC"; }
+assert_rc_nonzero() { [ "$RC" != 0 ] || fail "期望失败退出，实际 0"; }
+assert_out() { grep -qF -- "$1" "$T/out" || fail "输出里缺少：$1"; }
+assert_not_out() { ! grep -qF -- "$1" "$T/out" || fail "输出里不应出现：$1"; }
+assert_file() { [ -e "$1" ] || fail "缺少文件：$1"; }
+assert_no_file() { [ ! -e "$1" ] || fail "不应存在：$1"; }
+assert_contains() { grep -qF -- "$2" "$1" 2>/dev/null || fail "$1 里缺少：$2"; }
+assert_not_contains() { ! grep -qF -- "$2" "$1" 2>/dev/null || fail "$1 里不应出现：$2"; }
+
+# 读 status.json 字段；数组按行输出
+st() {
+  F=$2 perl -MJSON::PP -0777 -ne 'my $j=decode_json($_); my $v=$j->{$ENV{F}};
+    print ref($v) eq "ARRAY" ? join("\n",@$v) : (defined $v ? $v : "")' "$1/status.json" 2>/dev/null
+}
+tdir() { echo "$REPO/.council/tasks/$1"; }
+wt() { st "$(tdir "$1")" worktree; }
+codex_calls() { cat "$MOCK_STATE/calls.log" 2>/dev/null | awk '/^codex/{n++} END{print n+0}'; }
+agy_calls() { cat "$MOCK_STATE/calls.log" 2>/dev/null | awk '/^agy/{n++} END{print n+0}'; }
+
+# 运行 council.sh（在仓库根目录），输出写到 $T/out，退出码放 RC
+c() { (cd "$REPO" && bash "$COUNCIL" "$@") > "$T/out" 2>&1; RC=$?; }
+
+setup() {
+  T=$(mktemp -d "$ROOT_TMP/t.XXXXXX")
+  export HOME="$T/home"; mkdir -p "$HOME"
+  export COUNCIL_WORKTREE_ROOT="$T/worktrees"
+  export MOCK_STATE="$T/mock"; mkdir -p "$MOCK_STATE"
+  unset MOCK_CODEX_ACTION MOCK_CODEX_REPORT MOCK_CODEX_EXIT MOCK_AGY_ACTION MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE MOCK_AGY_EXIT
+  REPO="$T/repo"; mkdir -p "$REPO"
+  (
+    cd "$REPO" || exit 1
+    git init -q -b main
+    git config commit.gpgsign false
+    mkdir -p web/src/login web/tests/login api "docs/中文 目录" a b
+    echo 'export const a = 1' > web/src/login/a.js
+    echo 'old' > web/src/login/old.js
+    echo 'openapi: 3.0.0' > web/src/login/api.yaml
+    echo 'other' > web/src/other.js
+    echo 'openapi: 3.0.0' > api/openapi.yaml
+    echo '说明' > "docs/中文 目录/说明.md"
+    echo 'readme v1' > README.md
+    echo keep > a/.keep; echo keep > b/.keep
+    git add -A && git commit -qm init
+  ) || { echo "setup 失败"; exit 1; }
+}
+
+# mk_task <id> <agent> <test命令或空> <scope...> [-- <contract...>]
+mk_task() {
+  local id=$1 agent=$2 test=$3; shift 3
+  local d; d=$(tdir "$id"); mkdir -p "$d"
+  {
+    echo '---'
+    echo "id: $id"
+    echo "agent: $agent            # codex | agy | claude"
+    echo 'scope:                  # 允许改动的路径前缀'
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do echo "  - $1"; shift; done
+    if [ "${1:-}" = -- ]; then
+      shift
+      echo 'contract:'
+      for x in "$@"; do echo "  - $x"; done
+    fi
+    [ -n "$test" ] && echo "test: $test"
+    echo '---'
+    echo '## 目标'
+    echo "测试任务 $id"
+    echo '## 验收标准'
+    echo "- 验收标准-$id"
+    echo '## 背景与约束'
+    echo '无'
+  } > "$d/task.md"
+}
+
+# ---------------- 测试 ----------------
+
+t_header_parse_strict() {
+  setup
+  mkdir -p "$(tdir bad)"
+  printf -- '---\nid: bad\nagent: codex\nscope: web/\n---\n' > "$(tdir bad)/task.md"
+  c task codex .council/tasks/bad
+  assert_rc 2; assert_out "scope"
+  printf -- '---\nid: other\nagent: codex\nscope:\n  - web/\n---\n' > "$(tdir bad)/task.md"
+  c task codex .council/tasks/bad
+  assert_rc 2; assert_out "id"
+  printf -- '---\nid: bad\nagent: codex\nscope:\n  - ../x/\n---\n' > "$(tdir bad)/task.md"
+  c task codex .council/tasks/bad
+  assert_rc 2
+  printf -- '---\nid: bad\nagent: codex\nfoo: 1\nscope:\n  - web/\n---\n' > "$(tdir bad)/task.md"
+  c task codex .council/tasks/bad
+  assert_rc 2; assert_out "foo"
+  assert_eq "$(codex_calls)" 0 "格式错误时不应调用 codex"
+}
+
+t_codex_basic_and_exclude() {
+  setup
+  mk_task t1 codex 'test -f web/src/login/new.js' web/src/login/ -- api/openapi.yaml
+  export MOCK_CODEX_ACTION='echo new > web/src/login/new.js'
+  c task codex .council/tasks/t1
+  assert_rc 0; assert_out "finished"
+  local d; d=$(tdir t1)
+  assert_eq "$(st "$d" state)" finished
+  assert_eq "$(st "$d" round)" 1
+  assert_eq "$(st "$d" branch)" council/t1
+  local w; w=$(wt t1)
+  case "$w" in "$COUNCIL_WORKTREE_ROOT"/repo-*/t1) ;; *) fail "worktree 路径不对：$w" ;; esac
+  assert_file "$w/.council-task/task.md"
+  cmp -s "$d/task.md" "$w/.council-task/task.md" || fail "任务副本不一致"
+  assert_file "$d/task.snapshot.md"
+  assert_file "$d/codex-report-r1.md"
+  assert_eq "$(cat "$d/report-latest.md")" "mock codex report"
+  assert_contains "$REPO/.git/info/exclude" ".council/"
+  assert_contains "$REPO/.git/info/exclude" ".council-task/"
+  [ -z "$(git -C "$w" status --porcelain)" ] || fail "提交后 worktree 应干净"
+  [ -z "$(git -C "$REPO" status --porcelain)" ] || fail "主仓库不应出现 .council 改动"
+  git -C "$REPO" log -1 --format=%B council/t1 | grep -q "codex" || fail "提交说明缺少执行者"
+  git -C "$REPO" log -1 --format=%B council/t1 | grep -q "第 1 轮" || fail "提交说明缺少轮次"
+  assert_eq "$(st "$d" base)" "$(git -C "$REPO" rev-parse main)"
+  assert_eq "$(st "$d" head)" "$(git -C "$REPO" rev-parse council/t1)"
+  grep -q 'workspace-write' "$MOCK_STATE/codex-mode-1.txt" || fail "派活应使用 workspace-write"
+  assert_contains "$MOCK_STATE/codex-prompt-1.txt" "测试任务 t1"
+  assert_contains "$MOCK_STATE/calls.log" "[-C] [$w]"
+  [ -d "$d/.lock" ] && fail "结束后锁应释放"
+  ok
+}
+
+t_lock() {
+  setup
+  mk_task lk codex '' web/src/login/
+  local d; d=$(tdir lk)
+  sleep 30 & local holder=$!
+  mkdir -p "$d/.lock"; echo "$holder" > "$d/.lock/pid"
+  c task codex .council/tasks/lk
+  assert_rc 2; assert_out "正被"
+  assert_eq "$(codex_calls)" 0
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  # 持锁进程已退出 → 视为残留锁，接管
+  export MOCK_CODEX_ACTION='echo x > web/src/login/x.js'
+  c task codex .council/tasks/lk
+  assert_rc 0; assert_out "残留"
+  assert_no_file "$d/.lock"
+  # 真并发：第一个运行中时第二个被拒
+  printf 'x\n' > "$d/feedback-r1.md"
+  export MOCK_CODEX_ACTION='sleep 2; echo y > web/src/login/y.js'
+  (cd "$REPO" && bash "$COUNCIL" task codex .council/tasks/lk > "$T/out1" 2>&1) &
+  local bg=$!
+  sleep 0.7
+  c task codex .council/tasks/lk
+  assert_rc 2; assert_out "正被"
+  wait "$bg"; assert_eq "$?" 0 "第一个进程应成功"
+  assert_eq "$(st "$d" round)" 2
+}
+
+t_rework_and_reuse() {
+  setup
+  mk_task rw codex '' web/src/login/
+  local d; d=$(tdir rw)
+  export MOCK_CODEX_ACTION='echo r1 > web/src/login/r.js'
+  c task codex .council/tasks/rw; assert_rc 0
+  local w1; w1=$(wt rw)
+  local c1; c1=$(git -C "$REPO" rev-parse council/rw)
+  # 没写 feedback 不能返工
+  c task codex .council/tasks/rw
+  assert_rc 2; assert_out "feedback-r1.md"
+  printf '请把 r1 改成 r2\n' > "$d/feedback-r1.md"
+  export MOCK_CODEX_ACTION='echo r2 > web/src/login/r.js'
+  export MOCK_CODEX_REPORT='round two report'
+  c task codex .council/tasks/rw; assert_rc 0
+  assert_eq "$(st "$d" round)" 2
+  assert_eq "$(wt rw)" "$w1" "返工应复用 worktree"
+  assert_file "$w1/.council-task/feedback-r1.md"
+  assert_contains "$MOCK_STATE/codex-prompt-last.txt" "请把 r1 改成 r2"
+  assert_contains "$MOCK_STATE/codex-prompt-last.txt" "第 2 轮"
+  assert_file "$d/codex-report-r1.md"; assert_file "$d/codex-report-r2.md"
+  assert_eq "$(cat "$d/report-latest.md")" "round two report"
+  assert_eq "$(git -C "$REPO" rev-parse council/rw~1)" "$c1" "第二轮应提交在第一轮之上"
+  assert_eq "$(st "$d" base)" "$(git -C "$REPO" rev-parse main)" "基准提交不应随轮次变化"
+  assert_eq "$(st "$d" round_base)" "$c1"
+}
+
+# 依次跑多个范围检查用例。scope：web/src/login/ 和中文目录；契约位于 scope 内
+scope_case() { # <名字> <期望状态> <action> [期望出现在越界列表的路径...]
+  local name=$1 want=$2 action=$3; shift 3
+  mk_task "$name" codex '' web/src/login/ "docs/中文 目录/" -- web/src/login/api.yaml
+  export MOCK_CODEX_ACTION="$action"
+  c task codex ".council/tasks/$name"
+  local d; d=$(tdir "$name")
+  [ "$(st "$d" state)" = "$want" ] || fail "[$name] 状态期望 $want，实际 $(st "$d" state)"
+  local p
+  for p in "$@"; do
+    st "$d" out_of_scope | grep -qxF -- "$p" || fail "[$name] 越界列表缺少 [$p]，实际：$(st "$d" out_of_scope | tr '\n' '|')"
+  done
+  if [ "$want" = finished ]; then
+    assert_rc 0
+    [ -z "$(st "$d" out_of_scope)" ] || fail "[$name] 不应有越界文件"
+  else
+    assert_rc 1
+  fi
+}
+
+t_scope_checks() {
+  setup
+  scope_case s-add finished 'echo n > web/src/login/new.js'
+  scope_case s-newdir finished 'mkdir -p web/src/login/sub/deep && echo n > web/src/login/sub/deep/x.js'
+  git -C "$REPO" show --name-only --format= council/s-newdir | grep -qx 'web/src/login/sub/deep/x.js' || fail "新目录里的文件应被提交"
+  scope_case s-del finished 'rm web/src/login/old.js'
+  scope_case s-ren-in finished 'git mv web/src/login/old.js web/src/login/renamed.js'
+  scope_case s-cn-in finished 'echo 内容 > "docs/中文 目录/说明 文件.md"'
+  git -C "$REPO" -c core.quotepath=false show --name-only --format= council/s-cn-in | grep -qxF 'docs/中文 目录/说明 文件.md' || fail "中文路径应被提交"
+  scope_case s-out-add out-of-scope 'echo n > web/src/other2.js' web/src/other2.js
+  scope_case s-out-untracked-dir out-of-scope 'mkdir -p newdir/a && echo n > newdir/a/b.txt' newdir/a/b.txt
+  scope_case s-out-del out-of-scope 'rm web/src/other.js' web/src/other.js
+  scope_case s-ren-in-out out-of-scope 'git mv web/src/login/old.js web/old.js' web/old.js
+  scope_case s-ren-out-in out-of-scope 'git mv web/src/other.js web/src/login/other.js' web/src/other.js
+  scope_case s-prefix out-of-scope 'mkdir -p web/src/login-admin && echo n > web/src/login-admin/x.js' web/src/login-admin/x.js
+  scope_case s-cn-out out-of-scope 'mkdir -p "其他 目录" && echo n > "其他 目录/文件 名.md"' "其他 目录/文件 名.md"
+  scope_case s-contract out-of-scope 'echo changed >> web/src/login/api.yaml' web/src/login/api.yaml
+  assert_out "契约"
+  # 范围项不带结尾斜杠，同样不能误放行 login-admin
+  mk_task s-noslash codex '' web/src/login
+  export MOCK_CODEX_ACTION='mkdir -p web/src/login-admin && echo n > web/src/login-admin/y.js; echo ok > web/src/login/ok.js'
+  c task codex .council/tasks/s-noslash
+  assert_rc 1
+  st "$(tdir s-noslash)" out_of_scope | grep -qx web/src/login-admin/y.js || fail "无斜杠范围项误放行"
+  st "$(tdir s-noslash)" out_of_scope | grep -qx web/src/login/ok.js && fail "范围内文件被误判"
+  true
+}
+
+t_out_of_scope_pauses() {
+  setup
+  mk_task oos codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo a > web/src/login/in.js; echo b > web/src/other.js'
+  c task codex .council/tasks/oos
+  assert_rc 1; assert_out "out-of-scope"; assert_out "web/src/other.js"
+  local w; w=$(wt oos)
+  assert_eq "$(git -C "$REPO" rev-parse council/oos)" "$(git -C "$REPO" rev-parse main)" "越界时不应提交"
+  assert_file "$w/web/src/login/in.js"
+  assert_eq "$(cat "$w/web/src/other.js")" b "应保留现场"
+  # 主线程处理后（撤销越界文件）可以重新 finish
+  git -C "$w" checkout -q -- web/src/other.js
+  c finish .council/tasks/oos
+  assert_rc 0; assert_eq "$(st "$(tdir oos)" state)" finished
+}
+
+t_scenario1_committed_out_of_scope() {
+  setup
+  # Codex 执行者偷偷提交越界改动，porcelain 为空
+  mk_task sc1 codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo b > web/src/other.js; echo a > web/src/login/in.js; git add -A; git commit -qm sneaky --no-verify'
+  c task codex .council/tasks/sc1
+  assert_rc 1
+  local d w; d=$(tdir sc1); w=$(wt sc1)
+  assert_eq "$(st "$d" state)" out-of-scope
+  st "$d" out_of_scope | grep -qx web/src/other.js || fail "已提交的越界文件没查出来"
+  assert_eq "$(git -C "$REPO" log -1 --format=%s council/sc1)" sneaky "不应移动分支"
+  # agy 接力同样
+  mk_task sc1b agy '' web/src/login/
+  c prepare agy .council/tasks/sc1b; assert_rc 0
+  w=$(wt sc1b)
+  ( cd "$w" && echo b > web/src/other.js && git add -A && git commit -qm sneaky2 --no-verify \
+    && printf '任务 sc1b 第 1 轮\n\n改了 other\n' > .council-task/agy-report-r1.md )
+  [ -z "$(git -C "$w" status --porcelain)" ] || fail "前提：porcelain 应为空"
+  c finish .council/tasks/sc1b
+  assert_rc 1
+  assert_eq "$(st "$(tdir sc1b)" state)" out-of-scope
+  assert_eq "$(git -C "$REPO" log -1 --format=%s council/sc1b)" sneaky2
+}
+
+t_no_changes() {
+  setup
+  mk_task nc codex '' web/src/login/
+  export MOCK_CODEX_ACTION=':'
+  c task codex .council/tasks/nc
+  assert_rc 1; assert_eq "$(st "$(tdir nc)" state)" no-changes
+}
+
+t_copy_and_init_excluded() {
+  setup
+  mkdir -p "$REPO/.council" "$REPO/conf"
+  echo 'SECRET=test' > "$REPO/.env.test"
+  echo '{}' > "$REPO/conf/本地 配置.json"
+  echo 'REAL=1' > "$REPO/.env"
+  echo 'readme local edit' > "$REPO/README.md"
+  cat > "$REPO/.council/config.sh" <<'EOF'
+COUNCIL_INIT_CMD='touch .initialized && mkdir -p build && touch build/out.o'
+COUNCIL_COPY_FILES=(.env.test "conf/本地 配置.json" README.md)
+EOF
+  mk_task cp codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js'
+  c task codex .council/tasks/cp
+  assert_rc 0
+  local w; w=$(wt cp)
+  assert_file "$w/.env.test"; assert_file "$w/conf/本地 配置.json"; assert_file "$w/.initialized"
+  assert_no_file "$w/.env"
+  assert_eq "$(cat "$w/README.md")" "readme v1" "已跟踪文件不应被覆盖"
+  local files; files=$(git -C "$REPO" -c core.quotepath=false show --name-only --format= council/cp)
+  assert_eq "$files" "web/src/login/n.js" "只应提交执行者的改动"
+}
+
+t_timeout_kills_group() {
+  setup
+  mk_task to codex '' web/src/login/
+  export COUNCIL_TIMEOUT=1 COUNCIL_KILL_GRACE=1
+  export MOCK_CODEX_ACTION='sleep 300 & echo $! > "$MOCK_STATE/gc.pid"; sleep 300'
+  local t0; t0=$(date +%s)
+  c task codex .council/tasks/to
+  local t1; t1=$(date +%s)
+  unset COUNCIL_TIMEOUT COUNCIL_KILL_GRACE
+  assert_rc 1
+  [ $((t1 - t0)) -lt 15 ] || fail "超时没生效（用了 $((t1 - t0))s）"
+  assert_eq "$(st "$(tdir to)" state)" timeout
+  assert_eq "$(st "$(tdir to)" exit_code)" 124
+  local gc; gc=$(cat "$MOCK_STATE/gc.pid")
+  sleep 0.3
+  if kill -0 "$gc" 2>/dev/null; then kill "$gc"; fail "孙进程没被杀掉"; fi
+}
+
+t_codex_failure_and_missing_report() {
+  setup
+  mk_task cf codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js' MOCK_CODEX_EXIT=3
+  c task codex .council/tasks/cf
+  assert_rc 1; assert_eq "$(st "$(tdir cf)" state)" failed; assert_eq "$(st "$(tdir cf)" exit_code)" 3
+  assert_eq "$(git -C "$REPO" rev-parse council/cf)" "$(git -C "$REPO" rev-parse main)"
+  export MOCK_CODEX_EXIT=0 MOCK_CODEX_REPORT=__NONE__
+  c task codex .council/tasks/cf
+  assert_rc 1; assert_eq "$(st "$(tdir cf)" state)" failed; assert_out "报告"
+}
+
+t_tasks_list() {
+  setup
+  mk_task la codex '' web/src/login/
+  mk_task lb agy '' web/src/login/
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js'
+  c task codex .council/tasks/la
+  c prepare agy .council/tasks/lb
+  c tasks
+  assert_rc 0
+  grep -E 'la +.*codex +.*1 +.*finished' "$T/out" >/dev/null || fail "tasks 缺少 la"
+  grep -E 'lb +.*agy +.*1 +.*prepared' "$T/out" >/dev/null || fail "tasks 缺少 lb"
+  # 从子目录运行也能找到
+  (cd "$REPO/web/src" && bash "$COUNCIL" tasks) > "$T/out" 2>&1
+  assert_out "la"
+}
+
+t_prepare_finish_flow() {
+  setup
+  mk_task rl agy 'test -f web/src/login/r.js' web/src/login/ -- api/openapi.yaml
+  local d; d=$(tdir rl)
+  c prepare agy .council/tasks/rl
+  assert_rc 0
+  local w; w=$(wt rl)
+  assert_out "接任务 rl 第 1 轮"
+  assert_out "cd $w && agy"
+  assert_eq "$(st "$d" state)" prepared
+  assert_eq "$(agy_calls)" 0 "接力模式不应自动调用 agy"
+  assert_file "$w/.council-task/task.md"
+  # 报告缺失：未完成，状态不变
+  c finish .council/tasks/rl
+  assert_rc 1; assert_out "报告"; assert_eq "$(st "$d" state)" prepared
+  # agy 干活
+  ( cd "$w" && echo r1 > web/src/login/r.js && printf '# 任务 rl 第 1 轮\n\n新增 r.js\n' > .council-task/agy-report-r1.md )
+  c finish .council/tasks/rl
+  assert_rc 0; assert_eq "$(st "$d" state)" finished
+  assert_file "$d/agy-report-r1.md"
+  git -C "$REPO" log -1 --format=%B council/rl | grep -q "agy 第 1 轮" || fail "提交说明不对"
+  # finish 不再接受重复调用
+  c finish .council/tasks/rl
+  assert_rc 2
+  # 返工
+  printf '请改成 r2\n' > "$d/feedback-r1.md"
+  c prepare agy .council/tasks/rl
+  assert_rc 0; assert_out "接任务 rl 第 2 轮"; assert_out "按 feedback 修改"
+  assert_eq "$(wt rl)" "$w"
+  assert_file "$w/.council-task/feedback-r1.md"
+  assert_no_file "$w/.council-task/agy-report-r1.md"
+  assert_file "$w/.council-task/archive/agy-report-r1.md"
+  ( cd "$w" && echo r2 > web/src/login/r.js && printf '任务 rl 第 2 轮\n\n已按 feedback 修改\n' > .council-task/agy-report-r2.md )
+  c finish .council/tasks/rl
+  assert_rc 0; assert_eq "$(st "$d" round)" 2; assert_eq "$(st "$d" state)" finished
+  assert_eq "$(head -1 "$d/report-latest.md")" "任务 rl 第 2 轮"
+}
+
+t_scenario2_stale_report() {
+  setup
+  mk_task st2 agy '' web/src/login/
+  local d; d=$(tdir st2)
+  c prepare agy .council/tasks/st2
+  local w; w=$(wt st2)
+  ( cd "$w" && echo r1 > web/src/login/r.js && printf '任务 st2 第 1 轮\n' > .council-task/agy-report-r1.md )
+  c finish .council/tasks/st2; assert_rc 0
+  printf '再改\n' > "$d/feedback-r1.md"
+  c prepare agy .council/tasks/st2; assert_rc 0
+  # 情况 a：旧报告还在（agy 又写回了第 1 轮的文件名）
+  ( cd "$w" && echo r2 > web/src/login/r.js && cp .council-task/archive/agy-report-r1.md .council-task/agy-report-r1.md )
+  c finish .council/tasks/st2
+  assert_rc 1; assert_eq "$(st "$d" state)" stale-report
+  assert_eq "$(git -C "$REPO" rev-parse council/st2)" "$(st "$d" round_base)" "stale 时不应提交"
+  # 情况 b：文件名对，但开头写的是第 1 轮
+  rm "$w/.council-task/agy-report-r1.md"
+  printf '任务 st2 第 1 轮\n' > "$w/.council-task/agy-report-r2.md"
+  c finish .council/tasks/st2
+  assert_rc 1; assert_eq "$(st "$d" state)" stale-report
+  # 情况 c：轮次对，任务 id 不对
+  printf '任务 other 第 2 轮\n' > "$w/.council-task/agy-report-r2.md"
+  c finish .council/tasks/st2
+  assert_rc 1; assert_eq "$(st "$d" state)" stale-report
+  # 修正后可以收
+  printf '任务 st2 第 2 轮\n\n完成\n' > "$w/.council-task/agy-report-r2.md"
+  c finish .council/tasks/st2
+  assert_rc 0; assert_eq "$(st "$d" state)" finished
+}
+
+t_scenario3_review_pending() {
+  setup
+  mk_task rv codex '' web/src/login/ -- api/openapi.yaml
+  local d; d=$(tdir rv)
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js'
+  c task codex .council/tasks/rv; assert_rc 0
+  c review --task .council/tasks/rv
+  assert_rc 1
+  assert_eq "$(st "$d" state)" review-pending
+  assert_not_out "Wide character"
+  assert_eq "$(st "$d" result)" "已提交" "中文字段不应被重复编码"
+  assert_eq "$(codex_calls)" 1 "执行者 codex 不应审查自己"
+  assert_out "审查任务 rv"
+  local p="$d/agy-review-prompt-r1.md"
+  assert_file "$p"
+  assert_contains "$p" "web/src/login/n.js"
+  assert_contains "$p" "openapi: 3.0.0"
+  assert_contains "$p" "验收标准-rv"
+  assert_file "$(wt rv)/.council-task/review-prompt-r1.md"
+  local main0; main0=$(git -C "$REPO" rev-parse main)
+  c merge .council/tasks/rv --skip-test
+  assert_rc 2; assert_out "review-pending"
+  assert_eq "$(git -C "$REPO" rev-parse main)" "$main0" "review-pending 不能合并"
+  # agy 接力审查完成后，再跑 review --task 收回
+  printf '任务 rv 第 1 轮 审查\n\n未发现问题\n' > "$(wt rv)/.council-task/agy-review-r1.md"
+  c review --task .council/tasks/rv
+  assert_rc 0; assert_eq "$(st "$d" state)" reviewed
+  assert_file "$d/agy-review-r1.md"
+}
+
+t_review_task_by_codex() {
+  setup
+  mk_task ra agy '' web/src/login/ -- api/openapi.yaml
+  local d; d=$(tdir ra)
+  c prepare agy .council/tasks/ra
+  ( cd "$(wt ra)" && echo n > web/src/login/n.js && printf '任务 ra 第 1 轮\n' > .council-task/agy-report-r1.md )
+  c finish .council/tasks/ra; assert_rc 0
+  export MOCK_CODEX_REPORT='未发现问题'
+  c review --task .council/tasks/ra
+  assert_rc 0
+  assert_eq "$(st "$d" state)" reviewed
+  assert_eq "$(st "$d" reviewed_head)" "$(git -C "$REPO" rev-parse council/ra)"
+  assert_file "$d/review-r1-codex.md"
+  grep -q 'read-only' "$MOCK_STATE/codex-mode-1.txt" || fail "审查应只读"
+  assert_contains "$MOCK_STATE/codex-prompt-1.txt" "web/src/login/n.js"
+  assert_contains "$MOCK_STATE/codex-prompt-1.txt" "验收标准-ra"
+}
+
+t_scenario4_sequential_merge() {
+  setup
+  # pre-commit 钩子：合并时应执行，派活提交时不执行
+  printf '#!/bin/sh\necho hook >> "%s/hook.log"\n' "$T" > "$REPO/.git/hooks/pre-commit"
+  chmod +x "$REPO/.git/hooks/pre-commit"
+  mk_task ma codex 'test -f a/a.txt' a/
+  mk_task mb codex 'test -f b/b.txt && test -f a/a.txt' b/
+  mk_task mc codex 'false' a/
+  export MOCK_CODEX_ACTION='echo A > a/a.txt'; c task codex .council/tasks/ma; assert_rc 0
+  export MOCK_CODEX_ACTION='echo B > b/b.txt'; c task codex .council/tasks/mb; assert_rc 0
+  export MOCK_CODEX_ACTION='echo C > a/c.txt'; c task codex .council/tasks/mc; assert_rc 0
+  assert_no_file "$T/hook.log"
+  local base; base=$(git -C "$REPO" rev-parse main)
+  # mb 先合并：此时 main 上没有 a/a.txt，测试应失败，main 不动
+  c merge .council/tasks/mb --self-reviewed
+  assert_rc 1
+  assert_eq "$(git -C "$REPO" rev-parse main)" "$base" "测试失败不应更新分支"
+  assert_eq "$(st "$(tdir mb)" state)" finished
+  # 正常顺序：ma → mb
+  c merge .council/tasks/ma --self-reviewed
+  assert_rc 0
+  local sa; sa=$(st "$(tdir ma)" squash)
+  assert_eq "$(st "$(tdir ma)" state)" merged
+  assert_eq "$(git -C "$REPO" rev-parse main)" "$sa"
+  assert_eq "$(git -C "$REPO" rev-parse main~1)" "$base"
+  assert_file "$REPO/a/a.txt"
+  assert_file "$T/hook.log"
+  c merge .council/tasks/mb --self-reviewed
+  assert_rc 0
+  local sb; sb=$(st "$(tdir mb)" squash)
+  assert_eq "$(git -C "$REPO" rev-parse main)" "$sb"
+  assert_eq "$(git -C "$REPO" rev-parse main~1)" "$sa" "第二个任务应合在第一个之上"
+  assert_file "$REPO/b/b.txt"
+  [ -z "$(git -C "$REPO" status --porcelain)" ] || fail "合并后主工作区应干净"
+  # 测试失败的任务不合并
+  c merge .council/tasks/mc --self-reviewed
+  assert_rc 1; assert_eq "$(git -C "$REPO" rev-parse main)" "$sb"
+  # clean 按 squash 提交号核对
+  c clean .council/tasks/ma
+  assert_rc 0
+  assert_eq "$(st "$(tdir ma)" state)" cleaned
+  git -C "$REPO" show-ref --verify --quiet refs/heads/council/ma && fail "分支应已删除"
+  [ "$(git -C "$REPO" worktree list | grep -c '/ma$')" = 0 ] || fail "worktree 应已删除"
+  [ "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" = 3 ] || fail "不应残留临时 worktree"
+}
+
+t_merge_exactly_reviewed_code() {
+  setup
+  mk_task ex codex 'test -f a/x.txt' a/
+  local d; d=$(tdir ex)
+  export MOCK_CODEX_ACTION='echo v1 > a/x.txt'; c task codex .council/tasks/ex; assert_rc 0
+  printf '改成 v2\n' > "$d/feedback-r1.md"
+  export MOCK_CODEX_ACTION='echo v2 > a/x.txt'; c task codex .council/tasks/ex; assert_rc 0
+  export COUNCIL_AGENTS="codex agy" COUNCIL_AGY_MODE=apikey GEMINI_API_KEY=k
+  export MOCK_AGY_REPORT='未发现问题'
+  c review --task .council/tasks/ex   # 执行者是 codex → 由 agy(API key) 审
+  unset COUNCIL_AGENTS COUNCIL_AGY_MODE GEMINI_API_KEY
+  assert_rc 0; assert_eq "$(st "$d" state)" reviewed
+  local reviewed; reviewed=$(st "$d" reviewed_head)
+  # 审查后分支又有新提交 → 拒绝合并
+  ( cd "$(wt ex)" && echo v3 > a/x.txt && git commit -qam sneak --no-verify )
+  c merge .council/tasks/ex
+  assert_rc 2; assert_out "审查"
+  git -C "$(wt ex)" reset -q --hard "$reviewed"
+  c merge .council/tasks/ex
+  assert_rc 0
+  assert_eq "$(git -C "$REPO" show main:a/x.txt)" v2
+  [ -z "$(git -C "$REPO" diff "$reviewed" main -- a)" ] || fail "合入内容应恰好等于审过的代码"
+  assert_eq "$(st "$d" head)" "$reviewed"
+}
+
+t_clean_protection() {
+  setup
+  mk_task cl codex '' a/
+  local d; d=$(tdir cl)
+  export MOCK_CODEX_ACTION='echo A > a/cl.txt'; c task codex .council/tasks/cl; assert_rc 0
+  local w; w=$(wt cl)
+  c clean .council/tasks/cl
+  assert_rc 2; assert_file "$w"
+  c merge .council/tasks/cl --self-reviewed --skip-test; assert_rc 0
+  # 合并之后任务分支又有新提交 → 拒绝
+  ( cd "$w" && echo more > a/more.txt && git add -A && git commit -qm more --no-verify )
+  c clean .council/tasks/cl
+  assert_rc 2; assert_file "$w"
+  c clean .council/tasks/cl --force
+  assert_rc 0; assert_no_file "$w"; assert_eq "$(st "$d" state)" cleaned
+  # squash 提交被从目标分支上回退 → 拒绝
+  mk_task cl2 codex '' a/
+  export MOCK_CODEX_ACTION='echo A > a/cl2.txt'; c task codex .council/tasks/cl2
+  c merge .council/tasks/cl2 --self-reviewed --skip-test; assert_rc 0
+  git -C "$REPO" reset -q --hard HEAD~1
+  c clean .council/tasks/cl2
+  assert_rc 2
+}
+
+t_apikey_guards() {
+  setup
+  mkdir -p "$HOME/.gemini/antigravity-cli"
+  printf '{"model":"personal"}\n' > "$HOME/.gemini/antigravity-cli/settings.json"
+  cp "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig"
+  mk_task ak agy '' web/src/login/
+  export MOCK_AGY_ACTION='echo n > web/src/login/n.js'
+  # 默认接力模式：task agy 不可用
+  c task agy .council/tasks/ak
+  assert_rc 2; assert_out "prepare"
+  export COUNCIL_AGY_MODE=apikey
+  c task agy .council/tasks/ak
+  assert_rc 2; assert_out "GEMINI_API_KEY"
+  export GEMINI_API_KEY=test-key GOOGLE_GEMINI_BASE_URL=https://proxy.example
+  c task agy .council/tasks/ak
+  assert_rc 2; assert_out "GOOGLE_GEMINI_BASE_URL"
+  unset GOOGLE_GEMINI_BASE_URL
+  assert_eq "$(agy_calls)" 0 "防误用检查不通过时不应调用 agy"
+  # 日志里看不出 API 认证 → 失败
+  export MOCK_AGY_AUTH_LINE='signed in as someone@gmail.com'
+  c task agy .council/tasks/ak
+  assert_rc 1; assert_eq "$(st "$(tdir ak)" state)" failed; assert_out "API"
+  # 正常
+  unset MOCK_AGY_AUTH_LINE
+  printf 'x\n' > "$(tdir ak)/feedback-r1.md"
+  c task agy .council/tasks/ak
+  assert_rc 0; assert_eq "$(st "$(tdir ak)" state)" finished
+  assert_contains "$MOCK_STATE/calls.log" '"modelProvider":"gemini"'
+  assert_contains "$MOCK_STATE/calls.log" '[--sandbox]'
+  assert_not_contains "$MOCK_STATE/calls.log" 'dangerously'
+  assert_contains "$MOCK_STATE/agy-env.txt" "PWD=$(wt ak)"
+  cmp -s "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig" || fail "不应修改 agy 全局设置"
+  unset COUNCIL_AGY_MODE GEMINI_API_KEY
+}
+
+t_design_and_doc_review() {
+  setup
+  mkdir -p "$REPO/.council/d1"
+  printf '# 需求\n做一个登录表单\n' > "$REPO/.council/d1/brief.md"
+  export MOCK_CODEX_REPORT='codex 方案'
+  c design .council/d1
+  assert_rc 0
+  assert_eq "$(cat "$REPO/.council/d1/codex.md")" "codex 方案"
+  grep -q 'read-only' "$MOCK_STATE/codex-mode-1.txt" || fail "会审应只读"
+  assert_contains "$MOCK_STATE/codex-prompt-1.txt" "做一个登录表单"
+  assert_contains "$MOCK_STATE/codex-prompt-1.txt" "设计方案"
+  assert_file "$REPO/.council/d1/agy-prompt.md"
+  assert_out "参与会审"
+  # 评审现成文档
+  mkdir -p "$REPO/docs"
+  printf '# 方案\n用 cookie 存 token\n' > "$REPO/docs/plan.md"
+  c design .council/d2 --doc docs/plan.md
+  assert_rc 0
+  assert_file "$REPO/.council/d2/codex.md"
+  assert_contains "$MOCK_STATE/codex-prompt-2.txt" "用 cookie 存 token"
+  assert_contains "$MOCK_STATE/codex-prompt-2.txt" "修改建议"
+  assert_not_contains "$MOCK_STATE/codex-prompt-2.txt" "给出你的设计方案"
+  assert_contains "$REPO/.council/d2/agy-prompt.md" "用 cookie 存 token"
+  # 不给目录时自动建目录
+  c design --doc docs/plan.md
+  assert_rc 0; assert_out ".council/review-doc-"
+  # critique
+  printf '# 汇总\n结论\n' > "$REPO/.council/d2/synthesis.md"
+  printf 'agy 方案\n' > "$REPO/.council/d2/agy.md"
+  c critique .council/d2
+  assert_rc 0
+  assert_file "$REPO/.council/d2/codex-critique.md"
+  local last; last=$(cat "$MOCK_STATE/codex.count")
+  assert_contains "$MOCK_STATE/codex-prompt-$last.txt" "用 cookie 存 token"
+  assert_contains "$MOCK_STATE/codex-prompt-$last.txt" "agy 方案"
+  assert_contains "$MOCK_STATE/codex-prompt-$last.txt" "结论"
+  assert_not_contains "$MOCK_STATE/codex-prompt-$last.txt" "===== 方案：agy-prompt"
+  # agy 在 API key 模式下没有 key → 不调用，codex 照常
+  export COUNCIL_AGENTS="codex agy" COUNCIL_AGY_MODE=apikey
+  c design .council/d1
+  unset COUNCIL_AGENTS COUNCIL_AGY_MODE
+  assert_rc 0; assert_out "GEMINI_API_KEY"
+  assert_eq "$(agy_calls)" 0
+}
+
+t_review_worktree() {
+  setup
+  echo change >> "$REPO/web/src/other.js"
+  c review
+  assert_rc 0
+  assert_contains "$MOCK_STATE/calls.log" "[review] [--uncommitted]"
+  c review --focus "并发"
+  assert_rc 0
+  assert_contains "$MOCK_STATE/codex-prompt-last.txt" "并发"
+  git -C "$REPO" checkout -q -b feat
+  git -C "$REPO" commit -qam feat
+  c review
+  assert_rc 0
+  assert_contains "$MOCK_STATE/calls.log" "[--base] [main]"
+}
+
+# ---------------- 运行 ----------------
+ALL=$(declare -F | awk '{print $3}' | grep '^t_')
+pass=0 failn=0 failed=""
+for t in $ALL; do
+  if [ $# -gt 0 ]; then
+    m=0; for f in "$@"; do case "$t" in *"$f"*) m=1 ;; esac; done
+    [ $m = 1 ] || continue
+  fi
+  printf '%-40s ' "$t"
+  if ( "$t" ) > "$ROOT_TMP/$t.log" 2>&1; then
+    echo "通过"; pass=$((pass + 1))
+  else
+    echo "失败"; failn=$((failn + 1)); failed="$failed $t"
+    sed 's/^/  /' "$ROOT_TMP/$t.log"
+  fi
+done
+echo
+echo "通过 $pass，失败 $failn"
+# 清理 worktree 残留的 sleep 等进程后删除临时目录
+if [ "$failn" = 0 ]; then rm -rf "$ROOT_TMP"; else echo "临时目录保留：$ROOT_TMP"; fi
+HOME=$REAL_HOME
+[ "$failn" = 0 ]

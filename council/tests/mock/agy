@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 模拟 agy CLI（只用于 API key 模式的自动调用）。
+#   MOCK_STATE         状态目录
+#   MOCK_AGY_ACTION    在当前目录执行的 bash 片段
+#   MOCK_AGY_REPORT    打印到 stdout 的内容
+#   MOCK_AGY_AUTH_LINE 打印到 stderr 的认证日志（默认表示用了 API key）
+#   MOCK_AGY_EXIT      退出码
+set -u
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+mkdir -p "$state"
+{ printf 'agy'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
+{ echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; } > "$state/agy-env.txt"
+prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--print|--prompt) prompt=$2; shift 2 ;;
+    --settings|--model|--mode|--log-file|--add-dir) shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s' "$prompt" > "$state/agy-prompt-last.txt"
+if [ -n "${MOCK_AGY_ACTION:-}" ]; then
+  eval "$MOCK_AGY_ACTION"
+fi
+echo "${MOCK_AGY_AUTH_LINE-auth: using Gemini API key}" >&2
+printf '%s\n' "${MOCK_AGY_REPORT-mock agy report}"
+exit "${MOCK_AGY_EXIT:-0}"
