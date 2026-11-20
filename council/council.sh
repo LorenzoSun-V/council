@@ -29,6 +29,18 @@ AGY_MODE=${COUNCIL_AGY_MODE:-relay}
 KILL_GRACE=${COUNCIL_KILL_GRACE:-5}
 MAX_DIFF=${COUNCIL_MAX_DIFF_BYTES:-200000}
 CODEX_ARGS=${COUNCIL_CODEX_ARGS:-}
+# 按用途选 Codex 模型和推理强度；设为空字符串表示沿用 ~/.codex/config.toml 的默认值
+CODE_MODEL=${COUNCIL_CODEX_CODE_MODEL-gpt-6.2-sol}
+CODE_EFFORT=${COUNCIL_CODEX_CODE_EFFORT-max}
+DESIGN_MODEL=${COUNCIL_CODEX_DESIGN_MODEL-gpt-6.2-astra}
+DESIGN_EFFORT=${COUNCIL_CODEX_DESIGN_EFFORT-max}
+codex_model_args() { # code|design → -c model=... -c model_reasoning_effort=...
+  local m e
+  if [ "$1" = design ]; then m=$DESIGN_MODEL e=$DESIGN_EFFORT; else m=$CODE_MODEL e=$CODE_EFFORT; fi
+  [ -n "$m" ] && printf -- "-c model=\"%s\" " "$m"
+  [ -n "$e" ] && printf -- "-c model_reasoning_effort=\"%s\" " "$e"
+  return 0
+}
 AGY_ARGS=${COUNCIL_AGY_ARGS:-}
 WT_ROOT=${COUNCIL_WORKTREE_ROOT:-$HOME/council-worktrees}
 AGY_SETTINGS=${COUNCIL_AGY_SETTINGS:-'{"modelProvider":"gemini"}'}
@@ -577,7 +589,7 @@ cmd_task() {
     local net=""
     [ "${COUNCIL_CODEX_NETWORK:-0}" = 1 ] && net="-c sandbox_workspace_write.network_access=true"
     # shellcheck disable=SC2086
-    run_to "$t" "$pf" "$LOG" - "$CODEX_BIN" exec -s workspace-write -C "$WT" -o "$TASK_DIR/$rep" $net $CODEX_ARGS -
+    run_to "$t" "$pf" "$LOG" - "$CODEX_BIN" exec -s workspace-write -C "$WT" -o "$TASK_DIR/$rep" $net $(codex_model_args code) $CODEX_ARGS -
     rc=$?
   else
     local wtp; wtp=$(cd "$WT" && pwd -P)
@@ -798,7 +810,7 @@ cmd_review_task() {
     (
       if [ "$a" = codex ]; then
         # shellcheck disable=SC2086
-        run_to "$t" "$pf" "$log" - "$CODEX_BIN" exec -s read-only -C "$WT" -o "$out" $CODEX_ARGS -
+        run_to "$t" "$pf" "$log" - "$CODEX_BIN" exec -s read-only -C "$WT" -o "$out" $(codex_model_args code) $CODEX_ARGS -
       else
         run_agy "$t" "$WT" "$pf" "$out" "$log" "$AGY_SETTINGS"
       fi
@@ -1077,17 +1089,17 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
         (
           if [ "$MODE" != review ]; then
             # shellcheck disable=SC2086
-            run_to "$t" "$prompt" "$log" - "$CODEX_BIN" exec -s read-only $skipgit -C "$ROOT" -o "$out" $CODEX_ARGS -
+            run_to "$t" "$prompt" "$log" - "$CODEX_BIN" exec -s read-only $skipgit -C "$ROOT" -o "$out" $(codex_model_args design) $CODEX_ARGS -
           elif [ -n "$FOCUS" ]; then
             # codex exec review 不允许 --base 和自定义说明同时出现，有重点时改用完整提示词
             # shellcheck disable=SC2086
-            run_to "$t" "$prompt" "$log" - "$CODEX_BIN" exec review $CODEX_ARGS -o "$out" -
+            run_to "$t" "$prompt" "$log" - "$CODEX_BIN" exec review $(codex_model_args code) $CODEX_ARGS -o "$out" -
           elif [ -n "$BASE" ]; then
             # shellcheck disable=SC2086
-            run_to "$t" /dev/null "$log" - "$CODEX_BIN" exec review $CODEX_ARGS --base "$BASE" -o "$out"
+            run_to "$t" /dev/null "$log" - "$CODEX_BIN" exec review $(codex_model_args code) $CODEX_ARGS --base "$BASE" -o "$out"
           else
             # shellcheck disable=SC2086
-            run_to "$t" /dev/null "$log" - "$CODEX_BIN" exec review $CODEX_ARGS --uncommitted -o "$out"
+            run_to "$t" /dev/null "$log" - "$CODEX_BIN" exec review $(codex_model_args code) $CODEX_ARGS --uncommitted -o "$out"
           fi
           echo $? > "$log.status"
         ) &

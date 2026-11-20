@@ -48,13 +48,17 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 | `COUNCIL_TIMEOUT` | 自动调用的超时（秒） | 会审、审查 900；派活、合并测试 1800 |
 | `COUNCIL_KILL_GRACE` | 超时后 TERM 到 KILL 的宽限（秒） | 5 |
 | `COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` | 命令路径 | 自动查找 |
-| `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数（如 `-m <模型>`） | 无 |
+| `COUNCIL_CODEX_CODE_MODEL` / `COUNCIL_CODEX_CODE_EFFORT` | 写代码和审查（`task`、`review`）用的 Codex 模型和推理强度 | `gpt-6.2-sol` / `max` |
+| `COUNCIL_CODEX_DESIGN_MODEL` / `COUNCIL_CODEX_DESIGN_EFFORT` | 方案设计和讨论（`design`、`critique`）用的模型和推理强度 | `gpt-6.2-astra` / `max` |
+| `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数，追加在模型参数之后 | 无 |
 | `COUNCIL_CODEX_NETWORK` | 设为 `1` 时 Codex 派活允许联网 | 关 |
 | `COUNCIL_WORKTREE_ROOT` | worktree 根目录 | `~/council-worktrees` |
 | `COUNCIL_MAX_DIFF_BYTES` | 嵌进审查提示词的 diff 上限 | 200000 |
 | `COUNCIL_AGY_SETTINGS` | API key 模式只读调用时传给 `agy --settings` 的 JSON | `{"modelProvider":"gemini"}` |
 | `COUNCIL_AGY_WRITE_SETTINGS` | API key 模式派活时的 `--settings`，`{{WORKTREE}}` 替换为 worktree 真实路径 | 见下方“待核对” |
 | `COUNCIL_AGY_AUTH_PATTERN` | 判断日志里用了 API key 认证的 perl 正则 | `(?i)api[ _-]?key` |
+
+模型参数以 `-c model="…" -c model_reasoning_effort="…"` 传给 codex，只影响当次调用，不改 `~/.codex/config.toml`。把某个模型或强度变量设为空字符串（如 `COUNCIL_CODEX_DESIGN_MODEL=`），就不传这一项，沿用 config.toml 的默认值。本机可用的模型名可以用 `codex debug models` 查。
 
 ## 命令
 

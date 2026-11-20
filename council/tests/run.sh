@@ -666,7 +666,7 @@ t_review_worktree() {
   echo change >> "$REPO/web/src/other.js"
   c review
   assert_rc 0
-  assert_contains "$MOCK_STATE/calls.log" "[review] [--uncommitted]"
+  grep -F "[review]" "$MOCK_STATE/calls.log" | grep -qF "[--uncommitted]" || fail "应调用 codex exec review --uncommitted"
   c review --focus "并发"
   assert_rc 0
   assert_contains "$MOCK_STATE/codex-prompt-last.txt" "并发"
@@ -675,6 +675,35 @@ t_review_worktree() {
   c review
   assert_rc 0
   assert_contains "$MOCK_STATE/calls.log" "[--base] [main]"
+}
+
+t_codex_model_selection() {
+  setup
+  local sol='[-c] [model="gpt-6.2-sol"] [-c] [model_reasoning_effort="max"]'
+  local astra='[-c] [model="gpt-6.2-astra"] [-c] [model_reasoning_effort="max"]'
+  mk_task md agy '' web/src/login/
+  c prepare agy .council/tasks/md
+  ( cd "$(wt md)" && echo n > web/src/login/n.js && printf '任务 md 第 1 轮\n' > .council-task/agy-report-r1.md )
+  c finish .council/tasks/md; assert_rc 0
+  c review --task .council/tasks/md; assert_rc 0
+  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[read-only]' || fail "审查应默认用 gpt-6.2-sol max"
+  mk_task mc codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo n > web/src/login/m.js'
+  c task codex .council/tasks/mc; assert_rc 0
+  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[workspace-write]' || fail "派活应默认用 gpt-6.2-sol max"
+  mkdir -p "$REPO/.council/dz"; printf 'brief\n' > "$REPO/.council/dz/brief.md"
+  c design .council/dz; assert_rc 0
+  tail -1 "$MOCK_STATE/calls.log" | grep -qF "$astra" || fail "会审应默认用 gpt-6.2-astra max"
+  echo change >> "$REPO/web/src/other.js"
+  c review; assert_rc 0
+  tail -1 "$MOCK_STATE/calls.log" | grep -qF "$sol" || fail "工作区审查应用 gpt-6.2-sol max"
+  # 设为空 → 不传，沿用 config.toml；COUNCIL_CODEX_ARGS 仍然追加在后面
+  COUNCIL_CODEX_DESIGN_MODEL= COUNCIL_CODEX_DESIGN_EFFORT= COUNCIL_CODEX_ARGS='-c x=1' c design .council/dz
+  assert_rc 0
+  tail -1 "$MOCK_STATE/calls.log" | grep -qF 'model' && fail "设为空时不应传模型参数"
+  tail -1 "$MOCK_STATE/calls.log" | grep -qF '[-c] [x=1]' || fail "COUNCIL_CODEX_ARGS 应追加"
+  COUNCIL_CODEX_DESIGN_MODEL=gpt-6.1-terra COUNCIL_CODEX_DESIGN_EFFORT=high c critique .council/dz 2>/dev/null
+  true
 }
 
 # ---------------- 运行 ----------------

@@ -96,6 +96,7 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 ## 9. 失败处理
 
+- 模型：写代码和审查默认 `gpt-6.2-sol`，方案设计和讨论默认 `gpt-6.2-astra`，推理强度都是 `max`。用户要换时，用 `COUNCIL_CODEX_CODE_MODEL`、`COUNCIL_CODEX_DESIGN_MODEL`（以及对应的 `_EFFORT`）覆盖当次调用，不要改 `~/.codex/config.toml`。
 - 找不到命令：`COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` 指定路径。
 - 没登录或额度用尽：日志里会有提示，请用户在终端运行 `codex login` 等。
 - 超时：调大 `COUNCIL_TIMEOUT`（秒）；超时会结束整个进程组。
