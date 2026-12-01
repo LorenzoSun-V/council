@@ -52,11 +52,24 @@ council 因此：
 
 实测发现，agy 自己的权限设置限制不住它的写文件工具（全局设置 `allowNonWorkspaceAccess` 打开时能写到磁盘任何位置，`--settings` 覆盖不了），它的 `--sandbox` 起不来时还会自行改为不用沙箱重试。所以 council 用 macOS 的 `sandbox-exec` 把整个 agy 进程包起来：
 
-- 默认禁止一切写入，只放行：写代码时这个任务的 worktree；agy 自己的状态目录 `~/.gemini`；`~/Library/Caches`、`~/Library/Application Support`；系统临时目录；`/dev`；以及 `COUNCIL_AGY_WRITABLE` 里的目录。
+- 默认禁止一切写入，只放行：写代码时这个任务的 worktree（以及它所在外置卷根目录的 `.TemporaryItems`，原子写入要用）；agy 自己的状态目录 `~/.gemini`；`~/Library/Caches`、`~/Library/Application Support`；系统临时目录；`/dev`；以及 `COUNCIL_AGY_WRITABLE` 里的目录。
 - 审查和会审时连 worktree 也不放行。
 - 单独禁止写 `~/.gemini/antigravity-cli/settings.json`；禁止读写 `~/.ssh`、`~/.aws`、`~/.gnupg`。
 - 每次调用的配置文件保存在日志旁边（`.agy-r<N>.log.sb`），事后可查。
 - `sandbox-exec` 不可用时，auto 模式拒绝运行 agy，绝不在没有外层沙箱的情况下调用。
+
+agy 和它运行的命令都能看到环境变量 `COUNCIL_AGY_SANDBOX=1`，项目的测试脚本可以据此调整（见下节）。
+
+### 在 agy 沙箱里跑测试要注意
+
+macOS 不允许嵌套沙箱：在外层沙箱里，任何再调用 `sandbox-exec` 的工具都会失败（`sandbox_apply: Operation not permitted`）。已知会这样做的：
+- **SwiftPM** 编译 `Package.swift`：`swift test` / `swift build` 加 `--disable-sandbox`
+- **Xcode 包管理和插件**：`xcodebuild … -IDEPackageSupportDisableManifestSandbox=YES -IDEPackageSupportDisablePluginExecutionSandbox=YES`
+- **Swift 宏插件**（如 `@Observable`）：`xcodebuild … 'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox'`
+
+另外 `xcodebuild` 默认写 `~/Library/Developer/Xcode/DerivedData`，不在放行范围内，用 `-derivedDataPath .build/DerivedData` 放进 worktree；需要写登录钥匙串的测试在沙箱里会失败，不建议放行钥匙串。
+
+做法：项目里放一个测试脚本，任务单的 `test` 写这个脚本；脚本在 `COUNCIL_AGY_SANDBOX=1` 时才关闭工具链自带的沙箱、跳过钥匙串测试，其余情况（你手动跑、council 复跑、合并前测试）照常全量运行。示例见 homedock 的 `Scripts/council-test.sh`。
 
 每次调用还用 `--settings` 传入（只影响当次进程）：`"enableTerminalSandbox": false`（内层沙箱在外层里起不来），以及 `permissions.allow`：写代码时是任务单的 `test` 命令和 `git status / diff / log / show`，审查和会审时只有这几个 git 命令。其他命令会被 agy 自动拒绝，输出里会提示。
 

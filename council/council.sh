@@ -548,7 +548,12 @@ agy_profile() { # <输出文件> <可写目录（空 = 只读）>
     echo '(allow default)'
     echo '(deny file-write*)'
     echo '(allow file-write*'
-    [ -n "$w" ] && echo "  (subpath $(sbq "$(realdir "$w")"))"
+    if [ -n "$w" ]; then
+      local rw; rw=$(realdir "$w")
+      echo "  (subpath $(sbq "$rw"))"
+      # 外置盘上的原子写入（先写临时文件再替换）用的是该卷根目录下的 .TemporaryItems
+      case "$rw" in /Volumes/*/*) local vol=${rw#/Volumes/}; vol=${vol%%/*}; echo "  (subpath $(sbq "/Volumes/$vol/.TemporaryItems"))" ;; esac
+    fi
     for p in "$h/.gemini" "$h/Library/Caches" "$h/Library/Application Support" /private/var/folders /private/tmp; do
       echo "  (subpath $(sbq "$p"))"
     done
@@ -636,7 +641,7 @@ run_agy() {
   fi
   rm -f "$out"
   # shellcheck disable=SC2086
-  ( cd "$dir" && export GIT_OPTIONAL_LOCKS=0 && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $AGY_ARGS )
+  ( cd "$dir" && export GIT_OPTIONAL_LOCKS=0 COUNCIL_AGY_SANDBOX=1 && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $AGY_ARGS )
   rc=$?
   if [ -n "$clilog" ]; then
     if [ "$rc" = 0 ] && ! agy_auth_ok "$log" "$clilog"; then

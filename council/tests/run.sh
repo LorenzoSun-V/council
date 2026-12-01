@@ -759,6 +759,7 @@ t_agy_auto_task() {
   assert_not_contains "$sb" "(subpath \"$(cd "$REPO" && pwd -P)\")"
   assert_contains "$MOCK_STATE/agy-env.txt" "PWD=$w"
   assert_contains "$MOCK_STATE/agy-env.txt" "GIT_OPTIONAL_LOCKS=0"
+  assert_contains "$MOCK_STATE/agy-env.txt" "COUNCIL_AGY_SANDBOX=1"
   assert_contains "$MOCK_STATE/agy-prompt-1.txt" ".council-task/agy-report-r1.md"
   assert_contains "$MOCK_STATE/agy-prompt-1.txt" "BypassSandbox: true"
   assert_contains "$MOCK_STATE/agy-prompt-1.txt" '`python3 -m unittest discover -s tests -q`（必须原样运行'
@@ -874,6 +875,7 @@ t_real_sandbox_profile() {
   echo '{}' > "$HOME/.gemini/antigravity-cli/settings.json"
   c __agy-profile "$T/w.sb" "$X/wt"
   assert_rc 0
+  case "$X" in /Volumes/*/*) v=${X#/Volumes/}; v=${v%%/*}; assert_contains "$T/w.sb" "(subpath \"/Volumes/$v/.TemporaryItems\")" ;; esac
   "$REAL_SANDBOX" -f "$T/w.sb" bash -c "
     echo in > '$X/wt/inside.txt'
     mkdir -p '$X/wt/sub' && echo deep > '$X/wt/sub/deep.txt'

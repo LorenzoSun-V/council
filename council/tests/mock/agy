@@ -10,7 +10,7 @@ set -u
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 mkdir -p "$state"
 { printf 'agy'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
-{ echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; echo "GIT_OPTIONAL_LOCKS=${GIT_OPTIONAL_LOCKS:-}"; } > "$state/agy-env.txt"
+{ echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; echo "GIT_OPTIONAL_LOCKS=${GIT_OPTIONAL_LOCKS:-}"; echo "COUNCIL_AGY_SANDBOX=${COUNCIL_AGY_SANDBOX:-}"; } > "$state/agy-env.txt"
 prompt="" fmt=text settings="" model=""
 while [ $# -gt 0 ]; do
   case "$1" in
