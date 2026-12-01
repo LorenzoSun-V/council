@@ -15,3 +15,7 @@ COUNCIL_COPY_FILES=(
   .env.example
   web/.env.test
 )
+
+# agy（auto 模式）运行在系统沙箱里，只能写 worktree。测试需要写别的目录时在这里放行，
+# 只接受绝对路径或 ~/ 开头。默认不放行任何额外目录。
+# COUNCIL_AGY_WRITABLE=(~/.npm ~/.cache/pip)

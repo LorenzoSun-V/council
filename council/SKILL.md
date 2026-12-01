@@ -1,6 +1,6 @@
 ---
 name: council
-description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravity（agy/Gemini）在独立 worktree 里完成，由你审查、返工、合并；也可以请它们只读参与方案会审、评审现成文档、交叉审查代码。当用户说“派给 Codex”“让 agy 做”“派活”“返工”“合并任务”“会审”“评审这份文档”“交叉审查”“第二意见”“让 Codex 也看看”，或输入 /council 时使用。
+description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravity（agy/Gemini）在独立 worktree 里全自动完成，两者自动互审，由你核实、返工、合并；也可以请它们只读参与方案会审、评审现成文档、交叉审查代码。当用户说“派给 Codex”“让 agy 做”“派活”“返工”“合并任务”“会审”“评审这份文档”“交叉审查”“第二意见”“让 Codex 也看看”，或输入 /council 时使用。
 ---
 
 # Council：派活、会审与交叉审查
@@ -8,7 +8,7 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 你是**主线程**：定契约、写任务单、派活、审查、唯一的合并者、向用户汇报。动手的确定性操作全部交给本 skill 目录下的 `council.sh`，不要自己手动建 worktree、提交或合并任务分支。
 
 - 运行：`bash <本 skill 目录>/council.sh <命令> ...`，在仓库内任意目录都可以。
-- **只在本地会话运行**（需要本机的 codex、git worktree 和用户的 Antigravity）。
+- **只在本地会话运行**（需要本机的 codex、agy、git worktree 和 macOS 的 `sandbox-exec`）。
 - 所有任务和结果都在 `<仓库>/.council/` 下，已写进 `.git/info/exclude`，不会被提交。
 
 ## 1. 什么时候派、派给谁
@@ -16,8 +16,8 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 1. **值得才派**。小改动、和当前对话强相关的活（要用到大量对话上下文），你自己做。适合派的是边界清楚、能写出验收标准、能用测试检查的独立任务。
 2. **先契约后派活**。对话里定下的接口、数据结构、约束，派活前必须写回任务单的“背景与约束”；共享接口文件列进 `contract`。
 3. **派给谁先提建议**，一句话说明理由，例如：
-   - Codex：全自动，适合明确的实现、修复、补测试。
-   - agy：用户在 Antigravity 里亲自驱动（半自动接力），适合需要用户实时把关的活。
+   - Codex 和 agy 都是**全自动**（agy 默认 auto 模式，用用户的 Antigravity 个人订阅）。按擅长的方向选，或者选当前额度更充裕的那个。
+   - agy 接力（可选）：用户在 Antigravity 里亲自驱动，适合需要用户实时盯着、手动批准的活。
    - Claude 子 agent：用 Claude Code 原生子 agent 加 worktree 隔离；不经过 council.sh，完成后你同样审 diff。
    用户说“直接派”之后，这一轮不再问。
 
@@ -31,17 +31,21 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 ## 3. 派活与收尾
 
-### Codex（全自动）
+### Codex 和 agy（全自动）
 
 1. **后台运行**（Claude Code 里用后台 Bash），完成后会通知你：
-   `bash .../council.sh task codex <id>`
+   `bash .../council.sh task codex <id>` 或 `bash .../council.sh task agy <id>`
+   agy 单次调用通常要 1 到 4 分钟。
 2. 读输出里的“状态”行，再读 `report-latest.md`。状态含义：
    - `finished`：已提交到任务分支 `council/<id>`，进入审查（第 4 节）。
    - `out-of-scope`：越界或改了契约，**没有提交，现场保留**。把越界文件列给用户，问怎么处理：撤销这些改动后运行 `council.sh finish <id>` 重新收尾，或者修改任务单的 scope 后返工。不要自作主张扩大 scope。
-   - `no-changes` / `failed` / `timeout`：看报告和日志（`.council/tasks/<id>/.codex-r<N>.log`，只读需要的几行），决定重派、改任务单还是自己做。
+   - `no-changes` / `failed` / `timeout`：看报告和日志（`.council/tasks/<id>/.<执行者>-r<N>.log`，只读需要的几行），决定重派、改任务单还是自己做。
+   - agy 输出里出现“被自动拒绝”（auto-denied）：它需要的命令不在允许列表里。允许列表只有任务单的 `test` 命令和只读 git 命令；需要别的命令时，把它写进 `test`，或请用户在 `COUNCIL_AGY_SETTINGS` 里加。
 3. 通知漏了也能找回：`council.sh tasks`。
 
-### agy（半自动接力）
+### agy 接力（可选）
+
+只在用户要求亲自驱动时用。
 
 1. `bash .../council.sh prepare agy <id>`
 2. 把输出里的三样东西原样告诉用户：worktree 路径、终端命令 `cd <worktree> && agy`、要对 Antigravity 说的话（“接任务 <id> 第 N 轮”）。然后**等用户回来说做完了**，期间可以处理别的事。
@@ -49,16 +53,16 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
    - `stale-report`：agy 写的是旧报告或开头的 id、轮次不对。请用户让 agy 按本轮重写报告，再 finish。
    - 报告缺失：任务未完成，问用户情况。
    - 其余状态同 Codex。
-4. `COUNCIL_AGY_MODE=apikey` 时才能用 `council.sh task agy <id>` 全自动运行（按 API 计费）。不要为了省事建议用户切到这个模式。
+4. `COUNCIL_AGY_MODE=apikey` 是另一种全自动方式（按 API 计费），只在用户要求时使用。
 
 ## 4. 审查（不盲收）
 
 1. 先自己看：`git diff <base>..council/<id>`（base 在 `status.json`），在任务 worktree 里跑一遍 `test`。
-2. 改动不小时，后台运行 `council.sh review --task <id>`：审查“基准提交到任务分支最新提交”，自动附上契约和验收标准，并跳过执行者本人。
+2. 改动不小时，后台运行 `council.sh review --task <id>`：审查“基准提交到任务分支最新提交”，自动附上契约和验收标准，**由执行者之外的另一个模型审**（Codex 写的由 agy 审，agy 写的由 Codex 审）。
    - `reviewed`：读 `review-r<N>-<模型>.md`。
-   - `review-pending`：跳过执行者后没有可自动调用的审查者，**这不算审查通过**。告诉用户可以在 Antigravity 里对该任务 worktree 说“审查任务 <id>”，agy 写完后再运行一次 `review --task` 收回；用户不想审，就由你自己审，合并时加 `--self-reviewed`。
+   - `review-pending`：另一个模型不可用（没登录、额度用完、系统沙箱不可用、只配了一个模型，或 agy 是接力模式），**这不算审查通过**。agy 接力模式下输出会给出“审查任务 <id>”这句话，转告用户；否则由你自己审，合并时加 `--self-reviewed`。
 3. 每条意见都到代码里核实，归入三类：**必须修 / 可选 / 不成立**（写明理由）。不同来源的同一问题合并成一条。
-4. 有“必须修”：写 `.council/tasks/<id>/feedback-r<N>.md`（N 是刚完成的轮次），逐条写清问题、位置、期望的改法，然后再次 `task codex <id>`，或 `prepare agy <id>` 并告诉用户在 Antigravity 原对话里说“接任务 <id> 第 N+1 轮，按 feedback 修改”。没写 feedback 脚本会拒绝返工。
+4. 有“必须修”：写 `.council/tasks/<id>/feedback-r<N>.md`（N 是刚完成的轮次），逐条写清问题、位置、期望的改法，然后再次 `task codex|agy <id>`（接力模式则 `prepare agy <id>`，并告诉用户在 Antigravity 原对话里说“接任务 <id> 第 N+1 轮，按 feedback 修改”）。没写 feedback 脚本会拒绝返工。
 5. 返工后重新审查。**合并的必须是最后一轮审过的代码**：审查之后任务分支若有新提交，脚本会拒绝合并，需要重新审查。
 
 ## 5. 合并（只有你能合并）
@@ -74,11 +78,11 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 ## 6. 方案会审与文档评审（只读）
 
-- **方案会审**：新建 `.council/<YYYYMMDD>-<主题>/brief.md`（背景、约束、已定决定、相关文件路径、希望回答的问题；必须能独立读懂），后台运行 `council.sh design <目录>`。
+- **方案会审**：新建 `.council/<YYYYMMDD>-<主题>/brief.md`（背景、约束、已定决定、相关文件路径、希望回答的问题；必须能独立读懂），后台运行 `council.sh design <目录>`。Codex 和 agy 同时只读出方案，结果在 `codex.md`、`agy.md`。
 - **评审现成文档**：`council.sh design [<目录>] --doc <文件>`，提示词改为“找问题、提修改建议”。可以在目录里放 `brief.md` 作补充背景；不给目录时自动建 `.council/review-doc-<时间>-<文件名>/`。
 - 等待期间，先把**你自己**的独立意见写进同目录 `claude.md`，写完前不读其他模型的答案。
 - 结束后写 `synthesis.md`：共识、分歧表（议题 | 各方立场 | 你的判断和理由；依据是代码和约束，不是多数票）、值得吸收的想法、推荐结论、需要用户拍板的问题。
-- agy 想参与：输出里会给出接力的话（“参与会审 <目录>”），转告用户；agy 的结果写在 `agy.md`。
+- agy 为接力模式时，输出里会给出接力的话（“参与会审 <目录>”），转告用户；agy 的结果同样写在 `agy.md`。
 - 用户想深入：`council.sh critique <目录>`，各模型挑战 synthesis，输出 `*-critique.md`；据此修订并说明改了什么。
 
 ## 7. 审查当前工作区（非任务）
@@ -94,11 +98,21 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 审查意见一栏写“必须修 N / 可选 N / 不成立 N”。会审只汇报结论、分歧表、待拍板问题和目录路径。
 
-## 9. 失败处理
+## 9. 合规与安全边界（agy）
 
-- 模型：写代码和审查默认 `gpt-6.2-sol`，方案设计和讨论默认 `gpt-6.2-astra`，推理强度都是 `max`。用户要换时，用 `COUNCIL_CODEX_CODE_MODEL`、`COUNCIL_CODEX_DESIGN_MODEL`（以及对应的 `_EFFORT`）覆盖当次调用，不要改 `~/.codex/config.toml`。
+依据 Antigravity FAQ 和附加服务条款第 6 条（2026-11-30 读取）：个人订阅下，无头运行未修改的 `agy -p`、被其他 harness 当作子代理调用，都是允许的。
+
+1. 只通过 `council.sh` 调用官方 `agy` 命令，不改它、不绕过它。
+2. 不读取、不复制、不转交 agy 的登录凭证；不碰 `~/.gemini` 下的任何文件。
+3. 不把 agy 当作单纯的文本生成接口：给它的始终是“在仓库里完成任务”的提示词。
+4. agy 的写入边界由外层 `sandbox-exec` 保证（agy 自己的权限设置限制不住写文件工具）。系统沙箱不可用时脚本会拒绝自动运行 agy，这时改用接力或派给 Codex，**不要想办法绕过**。
+
+## 10. 失败处理
+
+- 模型：Codex 写代码和审查默认 `gpt-6.2-sol`，方案设计和讨论默认 `gpt-6.2-astra`，推理强度都是 `max`；agy 默认都用 `gemini-4-neon-high`。用户要换时，用 `COUNCIL_CODEX_CODE_MODEL`、`COUNCIL_CODEX_DESIGN_MODEL`（及 `_EFFORT`）、`COUNCIL_AGY_CODE_MODEL`、`COUNCIL_AGY_DESIGN_MODEL` 覆盖当次调用，不要改各 CLI 的配置文件。
 - 找不到命令：`COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` 指定路径。
-- 没登录或额度用尽：日志里会有提示，请用户在终端运行 `codex login` 等。
+- 没登录或额度用尽：日志里会有提示，请用户在终端运行 `codex login`，或交互式运行一次 `agy` 完成登录。
+- 测试需要写 worktree 以外的目录（如 `~/.npm` 缓存）：请用户在 `.council/config.sh` 里用 `COUNCIL_AGY_WRITABLE=(…)` 放行，不要自己加。
 - 超时：调大 `COUNCIL_TIMEOUT`（秒）；超时会结束整个进程组。
 - “任务正被其他进程操作”：同一任务已有命令在运行，等它结束；确认没有在运行时，按提示删除锁目录。
 - 永远不要使用 `--dangerously-bypass-approvals-and-sandbox`、`--dangerously-skip-permissions`，也不要手动改 `~/.codex`、`~/.gemini` 下的配置。

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# 模拟 macOS sandbox-exec：保存配置文件，然后照常执行后面的命令（不真正加沙箱）。
+#   MOCK_SANDBOX_FAIL=1  模拟系统沙箱不可用（退出码 71）
+set -u
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+mkdir -p "$state"
+[ "$1" = -f ] || { echo "mock sandbox-exec: 需要 -f" >&2; exit 64; }
+prof=$2; shift 2
+{ printf 'sandbox-exec'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/sandbox.log"
+if [ "${MOCK_SANDBOX_FAIL:-0}" = 1 ]; then
+  echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2
+  exit 71
+fi
+case "$1" in */true|true) ;; *)
+  n=$(( $(cat "$state/sandbox.count" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$state/sandbox.count"
+  cp "$prof" "$state/sandbox-$n.sb"
+  cp "$prof" "$state/sandbox-last.sb" ;;
+esac
+exec "$@"

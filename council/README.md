@@ -1,17 +1,17 @@
 # Council
 
-让 Claude Desktop 主线程把开发任务派给 Codex（GPT）或 Antigravity（agy / Gemini），或请它们只读参与会审和审查。方案见仓库根目录的 `council-plan_v3.1.md`。
+让 Claude Desktop 主线程把开发任务派给 Codex（GPT）或 Antigravity（agy / Gemini）全自动完成，两者自动互审；也可以请它们只读参与方案会审、评审文档、交叉审查。方案见仓库根目录的 `council-plan_v3.2.md`。
 
 ```
 council/
-├── council.sh            所有确定性操作（worktree、加锁、超时、范围检查、提交、审查、合并、清理）
+├── council.sh            所有确定性操作（worktree、加锁、超时、系统沙箱、范围检查、提交、审查、合并、清理）
 ├── SKILL.md              Claude 主线程的工作规则
 ├── templates/task.md     任务单模板
-├── examples/config.sh    项目配置示例（初始化命令、要复制的文件）
-├── tests/run.sh          模拟 CLI 测试（tests/mock/ 下是假的 codex 和 agy）
+├── examples/config.sh    项目配置示例（初始化命令、要复制的文件、agy 额外可写目录）
+├── tests/run.sh          测试（tests/mock/ 下是假的 codex、agy、sandbox-exec）
 └── README.md
 council-worker/
-└── SKILL.md              Antigravity 端的接力规则
+└── SKILL.md              Antigravity 端的执行者规则（无头调用和接力共用）
 ```
 
 ## 安装
@@ -26,9 +26,39 @@ ln -sfn "$PWD/council" ~/.claude/skills/council
 mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/config/skills/council-worker
 ```
 
-（在本仓库根目录执行。）安装后：Claude Desktop 新开本地会话即可用 `/council`；Antigravity 重启后，说“接任务 …”会匹配到 council-worker。
+（在本仓库根目录执行。）安装后：Claude Desktop 新开本地会话即可用 `/council`；agy 被 council 无头调用、或你在 Antigravity 里说“接任务 …”时，都会匹配到 council-worker。
 
-前提：`codex` 已 `codex login`；`git` ≥ 2.31；macOS 自带的 bash 3.2 和 perl 即可。
+前提：`codex` 已 `codex login`；`agy` 已交互式登录过一次；`git` ≥ 2.31；macOS 自带的 bash 3.2、perl 和 `sandbox-exec`。
+
+## agy 的三种模式
+
+| `COUNCIL_AGY_MODE` | 运行方式 | 额度 |
+|---|---|---|
+| `auto`（默认） | council.sh 在后台调用官方 `agy -p` | 个人订阅 |
+| `relay` | 你在 Antigravity 里亲自接任务（`prepare` / `finish`） | 个人订阅 |
+| `apikey` | 同 auto，但走 Gemini API；先过防误用检查 | 按 API 计费 |
+
+### 合规边界
+
+依据 [Antigravity FAQ](https://antigravity.google/docs/faq) 和 [附加服务条款](https://antigravity.google/terms) 第 6 条（**2026-11-30 读取**，页面没有更新日期；条款再变时要重新对照）：个人订阅下无头运行未修改的 `agy -p`、被其他 harness 当作子代理调用，都是允许的；禁止在官方运行时之外使用它的凭证、把它当作原始模型代理、共享或转售个人权益。
+
+council 因此：
+1. 只调用未修改的官方 `agy` 命令，只用它支持的参数；
+2. 不读取、不复制、不转交 agy 的登录凭证，不改 `~/.gemini` 下的任何文件；
+3. 给 agy 的提示词始终是“在仓库里完成任务”（写代码、审查改动、评审方案）；
+4. 永远不用 `--dangerously-skip-permissions`（安全原因：实测能写到工作区外）。
+
+### 写入边界：外层系统沙箱
+
+实测发现，agy 自己的权限设置限制不住它的写文件工具（全局设置 `allowNonWorkspaceAccess` 打开时能写到磁盘任何位置，`--settings` 覆盖不了），它的 `--sandbox` 起不来时还会自行改为不用沙箱重试。所以 council 用 macOS 的 `sandbox-exec` 把整个 agy 进程包起来：
+
+- 默认禁止一切写入，只放行：写代码时这个任务的 worktree；agy 自己的状态目录 `~/.gemini`；`~/Library/Caches`、`~/Library/Application Support`；系统临时目录；`/dev`；以及 `COUNCIL_AGY_WRITABLE` 里的目录。
+- 审查和会审时连 worktree 也不放行。
+- 单独禁止写 `~/.gemini/antigravity-cli/settings.json`；禁止读写 `~/.ssh`、`~/.aws`、`~/.gnupg`。
+- 每次调用的配置文件保存在日志旁边（`.agy-r<N>.log.sb`），事后可查。
+- `sandbox-exec` 不可用时，auto 模式拒绝运行 agy，绝不在没有外层沙箱的情况下调用。
+
+每次调用还用 `--settings` 传入（只影响当次进程）：`"enableTerminalSandbox": false`（内层沙箱在外层里起不来），以及 `permissions.allow`：写代码时是任务单的 `test` 命令和 `git status / diff / log / show`，审查和会审时只有这几个 git 命令。其他命令会被 agy 自动拒绝，输出里会提示。
 
 ## 项目配置（可选）
 
@@ -36,6 +66,7 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 
 - `COUNCIL_INIT_CMD`：新建 worktree 后运行的初始化命令（如安装依赖）。合并前的临时 worktree 也会运行。
 - `COUNCIL_COPY_FILES`：从主仓库复制到 worktree 的文件。只放示例配置或测试配置，**不要复制真实 `.env`**；已被 git 跟踪的文件会被跳过。
+- `COUNCIL_AGY_WRITABLE`：agy 测试需要写的额外目录（绝对路径或 `~/` 开头），如 `(~/.npm)`。默认不放行。
 
 复制进来的文件和初始化生成的未忽略文件，不参与范围检查，也不会被提交。
 
@@ -43,32 +74,33 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
-| `COUNCIL_AGENTS` | 会审和审查自动调用的模型（`codex`、`agy`） | `codex` |
-| `COUNCIL_AGY_MODE` | `relay`（接力）/ `apikey` | `relay` |
+| `COUNCIL_AGENTS` | 会审和审查自动调用的模型 | `codex agy` |
+| `COUNCIL_AGY_MODE` | `auto` / `relay` / `apikey` | `auto` |
 | `COUNCIL_TIMEOUT` | 自动调用的超时（秒） | 会审、审查 900；派活、合并测试 1800 |
 | `COUNCIL_KILL_GRACE` | 超时后 TERM 到 KILL 的宽限（秒） | 5 |
-| `COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` | 命令路径 | 自动查找 |
-| `COUNCIL_CODEX_CODE_MODEL` / `COUNCIL_CODEX_CODE_EFFORT` | 写代码和审查（`task`、`review`）用的 Codex 模型和推理强度 | `gpt-6.2-sol` / `max` |
-| `COUNCIL_CODEX_DESIGN_MODEL` / `COUNCIL_CODEX_DESIGN_EFFORT` | 方案设计和讨论（`design`、`critique`）用的模型和推理强度 | `gpt-6.2-astra` / `max` |
-| `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数，追加在模型参数之后 | 无 |
+| `COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` / `COUNCIL_SANDBOX_BIN` | 命令路径 | 自动查找 |
+| `COUNCIL_CODEX_CODE_MODEL` / `_EFFORT` | Codex 写代码和审查的模型、推理强度 | `gpt-6.2-sol` / `max` |
+| `COUNCIL_CODEX_DESIGN_MODEL` / `_EFFORT` | Codex 方案设计和讨论的模型、推理强度 | `gpt-6.2-astra` / `max` |
+| `COUNCIL_AGY_CODE_MODEL` | agy 写代码和审查的模型 | `gemini-4-neon-high` |
+| `COUNCIL_AGY_DESIGN_MODEL` | agy 方案设计和讨论的模型 | `gemini-4-neon-high` |
+| `COUNCIL_AGY_SETTINGS` | 额外合并进 agy `--settings` 的 JSON（`permissions` 里的列表会追加） | 无 |
+| `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数 | 无 |
 | `COUNCIL_CODEX_NETWORK` | 设为 `1` 时 Codex 派活允许联网 | 关 |
 | `COUNCIL_WORKTREE_ROOT` | worktree 根目录 | `<项目上一级目录>/council-worktrees`（和项目在同一块盘上） |
 | `COUNCIL_MAX_DIFF_BYTES` | 嵌进审查提示词的 diff 上限 | 200000 |
-| `COUNCIL_AGY_SETTINGS` | API key 模式只读调用时传给 `agy --settings` 的 JSON | `{"modelProvider":"gemini"}` |
-| `COUNCIL_AGY_WRITE_SETTINGS` | API key 模式派活时的 `--settings`，`{{WORKTREE}}` 替换为 worktree 真实路径 | 见下方“待核对” |
-| `COUNCIL_AGY_AUTH_PATTERN` | 判断日志里用了 API key 认证的 perl 正则 | `(?i)api[ _-]?key` |
+| `COUNCIL_AGY_AUTH_PATTERN` | apikey 模式下判断日志里用了 API key 认证的 perl 正则 | `(?i)api[ _-]?key` |
 
-模型参数以 `-c model="…" -c model_reasoning_effort="…"` 传给 codex，只影响当次调用，不改 `~/.codex/config.toml`。把某个模型或强度变量设为空字符串（如 `COUNCIL_CODEX_DESIGN_MODEL=`），就不传这一项，沿用 config.toml 的默认值。本机可用的模型名可以用 `codex debug models` 查。
+模型变量设为空字符串时不传该参数，沿用各 CLI 自己的默认。Codex 模型以 `-c model=… -c model_reasoning_effort=…` 传入，agy 以 `--model` 传入，都只影响当次调用。可用的模型名：`codex debug models`、`agy models`。
 
 ## 命令
 
 ```text
 council.sh task     codex <任务>           Codex 全自动派活（新任务或返工）
-council.sh task     agy   <任务>           仅 COUNCIL_AGY_MODE=apikey
+council.sh task     agy   <任务>           agy 全自动派活（auto / apikey 模式）
 council.sh prepare  agy   <任务>           接力：准备 worktree 和任务副本，打印接任务的话
-council.sh finish   <任务>                 收尾：收报告、范围检查、提交
+council.sh finish   <任务>                 收尾：收报告、范围检查、提交（接力，或越界处理后）
 council.sh tasks                           列出所有任务及状态
-council.sh review   --task <任务>          合并前审查任务分支（跳过执行者）
+council.sh review   --task <任务>          合并前审查任务分支（由执行者之外的模型审）
 council.sh merge    <任务> [--into 分支] [--self-reviewed] [--skip-test]
 council.sh clean    <任务> [--force]
 council.sh review   [--base 分支] [--uncommitted] [--focus 重点] [--out 目录]
@@ -77,13 +109,11 @@ council.sh design   [<目录>] --doc <文件>  评审现成文档：找问题、
 council.sh critique <目录>                 挑战 synthesis.md
 ```
 
-`<任务>` 可以写任务目录路径，也可以只写 id。退出码：0 成功；1 停在需要主线程处理的状态（越界、失败、超时、review-pending、测试失败等）；2 用法错误或被拒绝（格式错误、锁被占用、状态不允许等）。
+`<任务>` 可以写任务目录路径，也可以只写 id。退出码：0 成功；1 停在需要主线程处理的状态（越界、失败、超时、review-pending、测试失败等）；2 用法错误或被拒绝（格式错误、锁被占用、状态不允许、系统沙箱不可用等）。
 
-相对方案第 6 节的补充：
-
-- `merge` 是第 5.5 节合并流程的脚本化：在目标分支**最新**提交上的临时 worktree 里应用改动、跑测试，通过后才 squash 并更新目标分支（目标分支被检出时用 `--ff-only` 同步该工作区）。状态为 `reviewed` 时要求任务分支仍是审查时的那个提交；`finished` / `review-pending` 必须显式加 `--self-reviewed`。
-- `design --doc`：评审一份现成文档，文档快照存为目录里的 `.document.md`，`critique` 同样适用。
-- `review --task` 返回 `review-pending` 后，agy 写好 `.council-task/agy-review-r<N>.md`，再运行一次 `review --task` 即收回并记为 `reviewed`。
+- `merge`：在目标分支**最新**提交上的临时 worktree 里应用改动、跑测试，通过后才 squash 并更新目标分支（目标分支被检出时用 `--ff-only` 同步该工作区）。状态为 `reviewed` 时要求任务分支仍是审查时的那个提交；`finished` / `review-pending` 必须显式加 `--self-reviewed`。
+- `review --task`：另一个模型不可用时记为 `review-pending`（不算通过）。agy 接力模式下，agy 写好 `.council-task/agy-review-r<N>.md` 后再运行一次 `review --task` 即收回。
+- agy 自动派活时，优先收它按 skill 写的 `.council-task/agy-report-r<N>.md`（开头的 id 和轮次要对），否则用它的最终回复作为报告。
 
 ## 任务文件
 
@@ -91,8 +121,8 @@ council.sh critique <目录>                 挑战 synthesis.md
 <仓库>/.council/tasks/<id>/
   task.md  task.snapshot.md  status.json  feedback-r<N>.md
   <agent>-report-r<N>.md  report-latest.md -> 最新一轮报告
-  review-r<N>-<模型>.md  agy-review-prompt-r<N>.md  agy-review-r<N>.md
-  .<agent>-r<N>.log  .merge.log  .excluded  .lock/
+  review-r<N>-<模型>.md  agy-review-prompt-r<N>.md（接力）  agy-review-r<N>.md（接力）
+  .<agent>-r<N>.log  .<agent>-r<N>.log.sb（agy 的沙箱配置）  .merge.log  .excluded  .lock/
 <项目上一级目录>/council-worktrees/<仓库名>-<hash>/<id>/   worktree，分支 council/<id>
   .council-task/  task.md、feedback、agy 报告（已被 .git/info/exclude 忽略）
 ```
@@ -105,25 +135,12 @@ council.sh critique <目录>                 挑战 synthesis.md
 bash council/tests/run.sh
 ```
 
-全部在临时目录里运行（临时 HOME、临时仓库、模拟的 codex / agy），不会调用真实 CLI，也不会读写真实的 `~/.codex`、`~/.gemini`。可以带过滤词只跑部分测试，如 `bash council/tests/run.sh scope merge`。
+全部在临时目录里运行（临时 HOME、临时仓库、模拟的 codex / agy / sandbox-exec），不会调用真实 CLI，也不会读写真实的 `~/.codex`、`~/.gemini`。`t_real_sandbox_profile` 用系统自带的 `sandbox-exec` 和 `bash` 验证生成的沙箱配置确实拦得住往外写（不调用 agy）。可以带过滤词只跑部分测试，如 `bash council/tests/run.sh agy merge`。
 
-覆盖第 12 节：加锁（含残留锁接管、真并发）；worktree 新建与复用；任务副本；返工轮次；范围检查（新增、删除、重命名两侧、未跟踪、新目录内文件、中文和带空格路径、前缀误匹配、契约在范围内）；越界暂停与重新收尾；无改动；排除复制文件和初始化产物；超时杀进程组；`tasks` 找回；`prepare`/`finish` 全流程；`clean` 的保护；API key 模式防误用检查；以及必须通过的四个场景。
+## 真实验收（方案第 12 节）
 
-## 首轮真实验收（第 12 节）
+在外置盘上的演示仓库里，由 Claude Desktop 主线程按 SKILL.md 操作：
 
-在一个真实的小项目里，由 Claude Desktop 主线程按 SKILL.md 操作：
-
-1. 写任务单 `.council/tasks/<id>/task.md`（一个小修复，带 `test`）。
-2. `council.sh task codex <id>`（后台）→ `finished`，读报告、看 diff。
-3. 写 `feedback-r1.md` 退回一次 → 再 `task codex <id>` → 第 2 轮 `finished`。
-4. `council.sh review --task <id>`：执行者是 Codex、agy 为接力模式时会得到 `review-pending`；由 Claude 主线程自审（或交给 agy 审）。
-5. `council.sh merge <id> --self-reviewed`（若第 4 步已 `reviewed` 则不加）→ `merged`。
-6. 核对：`git diff <reviewed_head> <目标分支> -- <scope>` 为空，即**合进去的恰好是第二轮审过的代码**；`status.json` 里 `head`、`reviewed_head`、`squash` 一致可查。
-7. `council.sh clean <id>`。
-
-## 待核对（第二轮验收前）
-
-API key 模式（`COUNCIL_AGY_MODE=apikey`）的两处细节本机文档里查不到，已做成可配置项，第二轮验收时需用真实 agy 确认：
-
-- 派活时授予 worktree 写权限的 `--settings` 键名。默认值 `{"modelProvider":"gemini","permissions":{"allow":["write_file({{WORKTREE}}/)"]}}` 是按第 11 节实测的授权语法推测的；如果 agy 不认，改 `COUNCIL_AGY_WRITE_SETTINGS`。
-- 日志里 API key 认证的实际措辞；默认正则 `(?i)api[ _-]?key`，不匹配时调用会被判为失败（宁可失败也不回落到个人账号）。
+1. 第一轮：`task codex` → `review --task`（agy 自动审）→ 写 feedback 返工一次 → 再审 → `merge` → `clean`。
+2. 第二轮：`task agy` → `review --task`（Codex 审）→ 返工一次 → 再审 → `merge` → `clean`。
+3. 每轮核对 `git diff <reviewed_head> <目标分支> -- <scope>` 为空，即**合进去的恰好是最后一轮审过的代码**。

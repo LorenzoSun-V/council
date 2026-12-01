@@ -8,7 +8,7 @@ set -u
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
 COUNCIL="$(cd "$TESTS_DIR/.." && pwd)/council.sh"
 MOCKS="$TESTS_DIR/mock"
-chmod +x "$MOCKS/codex" "$MOCKS/agy"
+chmod +x "$MOCKS/codex" "$MOCKS/agy" "$MOCKS/sandbox-exec"
 ROOT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/council-tests.XXXXXX")
 REAL_HOME=$HOME
 
@@ -20,7 +20,8 @@ export GIT_AUTHOR_NAME=tester GIT_AUTHOR_EMAIL=tester@example.com
 export GIT_COMMITTER_NAME=tester GIT_COMMITTER_EMAIL=tester@example.com
 export GIT_CONFIG_NOSYSTEM=1
 export PATH="$MOCKS:$PATH"
-export COUNCIL_CODEX_BIN="$MOCKS/codex" COUNCIL_AGY_BIN="$MOCKS/agy"
+export COUNCIL_CODEX_BIN="$MOCKS/codex" COUNCIL_AGY_BIN="$MOCKS/agy" COUNCIL_SANDBOX_BIN="$MOCKS/sandbox-exec"
+REAL_SANDBOX=""; [ -x /usr/bin/sandbox-exec ] && REAL_SANDBOX=/usr/bin/sandbox-exec   # 不能用 command -v：PATH 里排在前面的是模拟的
 
 # ---------------- 断言与工具 ----------------
 fail() { echo "    ✗ $*"; echo "    --- 最近输出 ---"; sed 's/^/    | /' "$T/out" 2>/dev/null | tail -n 25; exit 1; }
@@ -54,7 +55,7 @@ setup() {
   export HOME="$T/home"; mkdir -p "$HOME"
   export COUNCIL_WORKTREE_ROOT="$T/worktrees"
   export MOCK_STATE="$T/mock"; mkdir -p "$MOCK_STATE"
-  unset MOCK_CODEX_ACTION MOCK_CODEX_REPORT MOCK_CODEX_EXIT MOCK_AGY_ACTION MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE MOCK_AGY_EXIT
+  unset MOCK_CODEX_ACTION MOCK_CODEX_REPORT MOCK_CODEX_EXIT MOCK_AGY_ACTION MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE MOCK_AGY_EXIT MOCK_AGY_STATUS MOCK_SANDBOX_FAIL
   REPO="$T/repo"; mkdir -p "$REPO"
   (
     cd "$REPO" || exit 1
@@ -129,6 +130,7 @@ t_codex_basic_and_exclude() {
   assert_eq "$(st "$d" state)" finished
   assert_eq "$(st "$d" round)" 1
   assert_eq "$(st "$d" branch)" council/t1
+  assert_eq "$(st "$d" test_result)" "通过" "脚本应在 worktree 里复跑测试"
   local w; w=$(wt t1)
   case "$w" in "$COUNCIL_WORKTREE_ROOT"/repo-*/t1) ;; *) fail "worktree 路径不对：$w" ;; esac
   assert_file "$w/.council-task/task.md"
@@ -440,6 +442,7 @@ t_scenario2_stale_report() {
 
 t_scenario3_review_pending() {
   setup
+  export COUNCIL_AGY_MODE=relay   # agy 接力模式：跳过执行者 codex 后没有可自动调用的审查者
   mk_task rv codex '' web/src/login/ -- api/openapi.yaml
   local d; d=$(tdir rv)
   export MOCK_CODEX_ACTION='echo n > web/src/login/n.js'
@@ -497,6 +500,8 @@ t_scenario4_sequential_merge() {
   export MOCK_CODEX_ACTION='echo A > a/a.txt'; c task codex .council/tasks/ma; assert_rc 0
   export MOCK_CODEX_ACTION='echo B > b/b.txt'; c task codex .council/tasks/mb; assert_rc 0
   export MOCK_CODEX_ACTION='echo C > a/c.txt'; c task codex .council/tasks/mc; assert_rc 0
+  assert_out "脚本复跑测试：失败"
+  assert_eq "$(st "$(tdir mc)" state)" finished "复跑测试失败不改变状态"
   assert_no_file "$T/hook.log"
   local base; base=$(git -C "$REPO" rev-parse main)
   # mb 先合并：此时 main 上没有 a/a.txt，测试应失败，main 不动
@@ -588,8 +593,8 @@ t_apikey_guards() {
   cp "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig"
   mk_task ak agy '' web/src/login/
   export MOCK_AGY_ACTION='echo n > web/src/login/n.js'
-  # 默认接力模式：task agy 不可用
-  c task agy .council/tasks/ak
+  # 接力模式：task agy 不可用
+  COUNCIL_AGY_MODE=relay c task agy .council/tasks/ak
   assert_rc 2; assert_out "prepare"
   export COUNCIL_AGY_MODE=apikey
   c task agy .council/tasks/ak
@@ -609,7 +614,8 @@ t_apikey_guards() {
   c task agy .council/tasks/ak
   assert_rc 0; assert_eq "$(st "$(tdir ak)" state)" finished
   assert_contains "$MOCK_STATE/calls.log" '"modelProvider":"gemini"'
-  assert_contains "$MOCK_STATE/calls.log" '[--sandbox]'
+  assert_not_contains "$MOCK_STATE/calls.log" '[--sandbox]'
+  assert_contains "$MOCK_STATE/agy-settings-last.json" '"enableTerminalSandbox":false'
   assert_not_contains "$MOCK_STATE/calls.log" 'dangerously'
   assert_contains "$MOCK_STATE/agy-env.txt" "PWD=$(wt ak)"
   cmp -s "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig" || fail "不应修改 agy 全局设置"
@@ -618,6 +624,7 @@ t_apikey_guards() {
 
 t_design_and_doc_review() {
   setup
+  export COUNCIL_AGY_MODE=relay   # 这一项测接力用的 prompt 文件；auto 模式见 t_agy_auto_design
   mkdir -p "$REPO/.council/d1"
   printf '# 需求\n做一个登录表单\n' > "$REPO/.council/d1/brief.md"
   export MOCK_CODEX_REPORT='codex 方案'
@@ -693,15 +700,15 @@ t_codex_model_selection() {
   grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[workspace-write]' || fail "派活应默认用 gpt-6.2-sol max"
   mkdir -p "$REPO/.council/dz"; printf 'brief\n' > "$REPO/.council/dz/brief.md"
   c design .council/dz; assert_rc 0
-  tail -1 "$MOCK_STATE/calls.log" | grep -qF "$astra" || fail "会审应默认用 gpt-6.2-astra max"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$astra" || fail "会审应默认用 gpt-6.2-astra max"
   echo change >> "$REPO/web/src/other.js"
   c review; assert_rc 0
-  tail -1 "$MOCK_STATE/calls.log" | grep -qF "$sol" || fail "工作区审查应用 gpt-6.2-sol max"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$sol" || fail "工作区审查应用 gpt-6.2-sol max"
   # 设为空 → 不传，沿用 config.toml；COUNCIL_CODEX_ARGS 仍然追加在后面
   COUNCIL_CODEX_DESIGN_MODEL= COUNCIL_CODEX_DESIGN_EFFORT= COUNCIL_CODEX_ARGS='-c x=1' c design .council/dz
   assert_rc 0
-  tail -1 "$MOCK_STATE/calls.log" | grep -qF 'model' && fail "设为空时不应传模型参数"
-  tail -1 "$MOCK_STATE/calls.log" | grep -qF '[-c] [x=1]' || fail "COUNCIL_CODEX_ARGS 应追加"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF 'model' && fail "设为空时不应传模型参数"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF '[-c] [x=1]' || fail "COUNCIL_CODEX_ARGS 应追加"
   COUNCIL_CODEX_DESIGN_MODEL=gpt-6.1-terra COUNCIL_CODEX_DESIGN_EFFORT=high c critique .council/dz 2>/dev/null
   true
 }
@@ -716,6 +723,173 @@ t_default_worktree_root_next_to_repo() {
   local parent; parent=$(cd "$T" && pwd -P)
   case "$(wt dw)" in "$parent"/council-worktrees/repo-*/dw) ;; *) fail "默认 worktree 应在项目上一级目录：$(wt dw)" ;; esac
   assert_no_file "$HOME/council-worktrees"
+}
+
+# ---------------- v3.2：agy auto 模式 ----------------
+
+t_agy_auto_task() {
+  setup
+  mkdir -p "$HOME/.gemini/antigravity-cli"; printf '{"model":"personal"}\n' > "$HOME/.gemini/antigravity-cli/settings.json"
+  cp "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig"
+  mk_task au agy 'python3 -m unittest discover -s tests -q' web/src/login/ -- api/openapi.yaml
+  local d; d=$(tdir au)
+  # agy 按 skill 把报告写进 .council-task/
+  export MOCK_AGY_ACTION='echo n > web/src/login/n.js; printf "任务 au 第 1 轮\n\n新增 n.js\n" > .council-task/agy-report-r1.md'
+  export MOCK_AGY_REPORT='最终回复'
+  c task agy .council/tasks/au
+  assert_rc 0; assert_eq "$(st "$d" state)" finished
+  assert_eq "$(head -1 "$d/report-latest.md")" "任务 au 第 1 轮" "应优先收报告文件"
+  local w wr; w=$(wt au); wr=$(cd "$w" && pwd -P)
+  # 调用方式：外层系统沙箱包着 agy，不用 agy 自己的 --sandbox
+  grep -qF "[$MOCKS/agy] [-p]" "$MOCK_STATE/sandbox.log" || fail "agy 应在 sandbox-exec 里运行"
+  assert_not_contains "$MOCK_STATE/calls.log" '[--sandbox]'
+  assert_not_contains "$MOCK_STATE/calls.log" 'dangerously'
+  assert_contains "$MOCK_STATE/calls.log" '[--model] [gemini-4-neon-high]'
+  assert_contains "$MOCK_STATE/calls.log" '[--output-format] [json]'
+  local sj="$MOCK_STATE/agy-settings-last.json"
+  assert_contains "$sj" '"enableTerminalSandbox":false'
+  assert_contains "$sj" 'command(python3 -m unittest discover -s tests -q)'
+  assert_contains "$sj" 'command(git status)'
+  assert_not_contains "$sj" 'modelProvider'
+  # 沙箱配置：只放行这个任务的 worktree；禁止写 agy 全局设置
+  local sb="$MOCK_STATE/sandbox-last.sb"
+  assert_contains "$sb" '(deny file-write*)'
+  assert_contains "$sb" "(subpath \"$wr\")"
+  assert_contains "$sb" "settings.json"
+  assert_not_contains "$sb" "(subpath \"$(cd "$REPO" && pwd -P)\")"
+  assert_contains "$MOCK_STATE/agy-env.txt" "PWD=$w"
+  assert_contains "$MOCK_STATE/agy-env.txt" "GIT_OPTIONAL_LOCKS=0"
+  assert_contains "$MOCK_STATE/agy-prompt-1.txt" ".council-task/agy-report-r1.md"
+  assert_contains "$MOCK_STATE/agy-prompt-1.txt" "BypassSandbox: true"
+  assert_contains "$MOCK_STATE/agy-prompt-1.txt" '`python3 -m unittest discover -s tests -q`（必须原样运行'
+  assert_out "脚本复跑测试："
+  assert_ne "$(st "$d" test_result)" "" "应记录脚本复跑测试的结果"
+  cmp -s "$HOME/.gemini/antigravity-cli/settings.json" "$T/settings.orig" || fail "不应修改 agy 全局设置"
+  # 返工：没写报告文件时退回用 JSON 里的最终回复
+  printf '改一下\n' > "$d/feedback-r1.md"
+  export MOCK_AGY_ACTION='echo m > web/src/login/n.js' MOCK_AGY_REPORT='任务 au 第 2 轮 回复'
+  c task agy .council/tasks/au
+  assert_rc 0; assert_eq "$(st "$d" round)" 2
+  assert_eq "$(cat "$d/report-latest.md")" "任务 au 第 2 轮 回复"
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "改一下"
+}
+
+t_agy_auto_failures() {
+  setup
+  mk_task af agy '' web/src/login/
+  local d; d=$(tdir af)
+  # 系统沙箱不可用 → 拒绝派活，不调用 agy
+  MOCK_SANDBOX_FAIL=1 c task agy .council/tasks/af
+  assert_rc 2; assert_out "sandbox-exec"
+  assert_eq "$(agy_calls)" 0
+  assert_eq "$(st "$d" state)" "" "被拒绝时不应开始派活"
+  # agy 返回非 SUCCESS → failed
+  export MOCK_AGY_ACTION='echo n > web/src/login/n.js' MOCK_AGY_STATUS=ERROR
+  c task agy .council/tasks/af
+  assert_rc 1; assert_eq "$(st "$d" state)" failed
+  assert_eq "$(git -C "$REPO" rev-parse council/af)" "$(git -C "$REPO" rev-parse main)" "失败时不应提交"
+  # 回复为空（权限被拒、整轮无输出）→ failed
+  unset MOCK_AGY_STATUS
+  export MOCK_AGY_REPORT='' MOCK_AGY_AUTH_LINE='jetski: no output produced — a tool required the "write_file" permission that headless mode cannot prompt for, so it was auto-denied.'
+  c task agy .council/tasks/af
+  assert_rc 1; assert_eq "$(st "$d" state)" failed; assert_out "auto-denied"
+  # agy 越界仍由范围检查兜底
+  unset MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE
+  export MOCK_AGY_ACTION='echo n > web/src/login/n.js; echo x > web/src/other.js'
+  c task agy .council/tasks/af
+  assert_rc 1; assert_eq "$(st "$d" state)" out-of-scope
+}
+
+t_cross_review_auto() {
+  setup
+  # Codex 写 → agy 审（只读：沙箱不放行 worktree）
+  mk_task xc codex '' web/src/login/ -- api/openapi.yaml
+  local d; d=$(tdir xc)
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js' MOCK_AGY_REPORT='agy：未发现问题'
+  c task codex .council/tasks/xc; assert_rc 0
+  c review --task .council/tasks/xc
+  assert_rc 0; assert_eq "$(st "$d" state)" reviewed
+  assert_eq "$(st "$d" review)" agy
+  assert_eq "$(cat "$d/review-r1-agy.md")" "agy：未发现问题"
+  assert_eq "$(codex_calls)" 1 "codex 不应审查自己"
+  assert_not_contains "$MOCK_STATE/sandbox-last.sb" "(subpath \"$(cd "$(wt xc)" && pwd -P)\")"
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "web/src/login/n.js"
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "验收标准-xc"
+  assert_not_contains "$MOCK_STATE/agy-settings-last.json" "command(python3"
+  # agy 写 → Codex 审
+  mk_task xa agy '' web/src/login/
+  export MOCK_AGY_ACTION='echo a > web/src/login/a2.js' MOCK_CODEX_REPORT='codex：未发现问题'
+  c task agy .council/tasks/xa; assert_rc 0
+  local n0; n0=$(agy_calls)
+  c review --task .council/tasks/xa
+  assert_rc 0; assert_eq "$(st "$(tdir xa)" review)" codex
+  assert_eq "$(agy_calls)" "$n0" "agy 不应审查自己"
+  # 只配了一个模型 → review-pending，且不提示接力
+  mk_task xp codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo p > web/src/login/p.js'
+  c task codex .council/tasks/xp
+  COUNCIL_AGENTS=codex c review --task .council/tasks/xp
+  assert_rc 1; assert_eq "$(st "$(tdir xp)" state)" review-pending
+  assert_not_out "对 Antigravity 说"
+  # 系统沙箱不可用 → agy 不可用 → review-pending
+  mk_task xs codex '' web/src/login/
+  export MOCK_CODEX_ACTION='echo s > web/src/login/s.js'
+  c task codex .council/tasks/xs
+  MOCK_SANDBOX_FAIL=1 c review --task .council/tasks/xs
+  assert_rc 1; assert_eq "$(st "$(tdir xs)" state)" review-pending
+}
+
+t_agy_auto_design() {
+  setup
+  mkdir -p "$REPO/.council/ad"; printf '# 需求\n聚合本地服务\n' > "$REPO/.council/ad/brief.md"
+  export MOCK_CODEX_REPORT='codex 方案' MOCK_AGY_REPORT='agy 方案'
+  c design .council/ad
+  assert_rc 0
+  assert_eq "$(cat "$REPO/.council/ad/codex.md")" "codex 方案"
+  assert_eq "$(cat "$REPO/.council/ad/agy.md")" "agy 方案"
+  assert_no_file "$REPO/.council/ad/agy-prompt.md"
+  assert_not_out "参与会审"
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "聚合本地服务"
+  assert_contains "$MOCK_STATE/calls.log" '[--model] [gemini-4-neon-high]'
+  # 只读：沙箱配置不放行仓库
+  assert_not_contains "$MOCK_STATE/sandbox-last.sb" "(subpath \"$(cd "$REPO" && pwd -P)\")"
+  # 换模型
+  COUNCIL_AGY_DESIGN_MODEL=gemini-4-hydrogen-high c design .council/ad
+  assert_rc 0
+  assert_eq "$(cat "$MOCK_STATE/agy-model-$(cat "$MOCK_STATE/agy.count").txt")" gemini-4-hydrogen-high \
+    || fail "会审应使用 COUNCIL_AGY_DESIGN_MODEL"
+  COUNCIL_AGY_DESIGN_MODEL= c design .council/ad
+  assert_eq "$(cat "$MOCK_STATE/agy-model-$(cat "$MOCK_STATE/agy.count").txt")" "" "设为空时不应传 --model"
+  true
+}
+
+# 用真实的 sandbox-exec 验证生成的配置：不调用 agy，只用 bash 往外写
+t_real_sandbox_profile() {
+  if [ -z "$REAL_SANDBOX" ]; then echo "    （本机没有 sandbox-exec，跳过）"; return 0; fi
+  setup
+  # 临时目录必须不在放行列表里（系统临时目录是放行的），所以建在测试目录旁边
+  local X; X=$(mktemp -d "$TESTS_DIR/.sbx.XXXXXX"); X=$(cd "$X" && pwd -P)
+  trap "rm -rf '$X'" EXIT   # 现在就展开：退出时局部变量已经不在了
+  mkdir -p "$X/wt" "$HOME/.gemini/antigravity-cli"
+  echo '{}' > "$HOME/.gemini/antigravity-cli/settings.json"
+  c __agy-profile "$T/w.sb" "$X/wt"
+  assert_rc 0
+  "$REAL_SANDBOX" -f "$T/w.sb" bash -c "
+    echo in > '$X/wt/inside.txt'
+    mkdir -p '$X/wt/sub' && echo deep > '$X/wt/sub/deep.txt'
+    echo out > '$X/outside.txt'
+    mkdir -p '${X}/wt2' && echo sib > '${X}/wt2/sibling.txt'
+    echo hack > '$HOME/.gemini/antigravity-cli/settings.json'
+    echo ok > '$HOME/.gemini/state.txt'
+    true" 2>/dev/null
+  assert_file "$X/wt/inside.txt"; assert_file "$X/wt/sub/deep.txt"
+  assert_no_file "$X/outside.txt"; assert_no_file "$X/wt2/sibling.txt"
+  assert_eq "$(cat "$HOME/.gemini/antigravity-cli/settings.json")" '{}' "不应能改 agy 全局设置"
+  assert_file "$HOME/.gemini/state.txt"
+  # 只读配置：worktree 也写不了
+  c __agy-profile "$T/r.sb" ""
+  "$REAL_SANDBOX" -f "$T/r.sb" bash -c "echo x > '$X/wt/ro.txt'" 2>/dev/null
+  assert_no_file "$X/wt/ro.txt"
 }
 
 # ---------------- 运行 ----------------

@@ -1,27 +1,43 @@
 #!/usr/bin/env bash
-# 模拟 agy CLI（只用于 API key 模式的自动调用）。
+# 模拟 agy CLI（自动调用：auto / apikey 模式）。
 #   MOCK_STATE         状态目录
-#   MOCK_AGY_ACTION    在当前目录执行的 bash 片段
-#   MOCK_AGY_REPORT    打印到 stdout 的内容
+#   MOCK_AGY_ACTION    在当前目录执行的 bash 片段（模拟改代码、写报告文件）
+#   MOCK_AGY_REPORT    最终回复（--output-format json 时放进 response）
+#   MOCK_AGY_STATUS    JSON 里的 status（默认 SUCCESS）
 #   MOCK_AGY_AUTH_LINE 打印到 stderr 的认证日志（默认表示用了 API key）
 #   MOCK_AGY_EXIT      退出码
 set -u
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 mkdir -p "$state"
 { printf 'agy'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
-{ echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; } > "$state/agy-env.txt"
-prompt=""
+{ echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; echo "GIT_OPTIONAL_LOCKS=${GIT_OPTIONAL_LOCKS:-}"; } > "$state/agy-env.txt"
+prompt="" fmt=text settings="" model=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -p|--print|--prompt) prompt=$2; shift 2 ;;
-    --settings|--model|--mode|--log-file|--add-dir) shift 2 ;;
+    --output-format) fmt=$2; shift 2 ;;
+    --settings) settings=$2; shift 2 ;;
+    --model) model=$2; shift 2 ;;
+    --mode|--log-file|--add-dir) shift 2 ;;
     *) shift ;;
   esac
 done
+n=$(( $(cat "$state/agy.count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$state/agy.count"
+printf '%s' "$prompt" > "$state/agy-prompt-$n.txt"
 printf '%s' "$prompt" > "$state/agy-prompt-last.txt"
+printf '%s' "$settings" > "$state/agy-settings-$n.json"
+printf '%s' "$settings" > "$state/agy-settings-last.json"
+echo "$model" > "$state/agy-model-$n.txt"
 if [ -n "${MOCK_AGY_ACTION:-}" ]; then
   eval "$MOCK_AGY_ACTION"
 fi
 echo "${MOCK_AGY_AUTH_LINE-auth: using Gemini API key}" >&2
-printf '%s\n' "${MOCK_AGY_REPORT-mock agy report}"
+report=${MOCK_AGY_REPORT-mock agy report}
+if [ "$fmt" = json ]; then
+  R=$report S=${MOCK_AGY_STATUS:-SUCCESS} perl -MJSON::PP -e '
+    print JSON::PP->new->utf8(0)->encode({status => $ENV{S}, response => $ENV{R}, num_turns => 1}), "\n"'
+else
+  printf '%s\n' "$report"
+fi
 exit "${MOCK_AGY_EXIT:-0}"

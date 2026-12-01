@@ -4,8 +4,8 @@
 #
 # 派活与收尾：
 #   council.sh task     codex <任务>             Codex 全自动派活（新任务或返工）
-#   council.sh task     agy   <任务>             仅 COUNCIL_AGY_MODE=apikey 时可用
-#   council.sh prepare  agy   <任务>             接力：准备 worktree 和任务副本，打印接任务的话
+#   council.sh task     agy   <任务>             agy 全自动派活（COUNCIL_AGY_MODE=auto 或 apikey）
+#   council.sh prepare  agy   <任务>             接力（可选）：准备 worktree 和任务副本，打印接任务的话
 #   council.sh finish   <任务>                   收尾：收报告、范围检查、提交
 #   council.sh tasks                             列出所有任务及状态
 #   council.sh review   --task <任务>            合并前审查任务分支（跳过执行者本人）
@@ -24,8 +24,8 @@
 set -uo pipefail
 
 SELF=$0
-AGENTS=${COUNCIL_AGENTS:-codex}
-AGY_MODE=${COUNCIL_AGY_MODE:-relay}
+AGENTS=${COUNCIL_AGENTS:-codex agy}
+AGY_MODE=${COUNCIL_AGY_MODE:-auto}
 KILL_GRACE=${COUNCIL_KILL_GRACE:-5}
 MAX_DIFF=${COUNCIL_MAX_DIFF_BYTES:-200000}
 CODEX_ARGS=${COUNCIL_CODEX_ARGS:-}
@@ -42,8 +42,10 @@ codex_model_args() { # code|design → -c model=... -c model_reasoning_effort=..
   return 0
 }
 AGY_ARGS=${COUNCIL_AGY_ARGS:-}
-AGY_SETTINGS=${COUNCIL_AGY_SETTINGS:-'{"modelProvider":"gemini"}'}
-AGY_WRITE_SETTINGS=${COUNCIL_AGY_WRITE_SETTINGS:-'{"modelProvider":"gemini","permissions":{"allow":["write_file({{WORKTREE}}/)"]}}'}
+AGY_SETTINGS=${COUNCIL_AGY_SETTINGS:-}
+# agy 按用途选模型；设为空字符串表示不传 --model，沿用 agy 全局默认
+AGY_CODE_MODEL=${COUNCIL_AGY_CODE_MODEL-gemini-4-neon-high}
+AGY_DESIGN_MODEL=${COUNCIL_AGY_DESIGN_MODEL-gemini-4-neon-high}
 AGY_AUTH_PATTERN=${COUNCIL_AGY_AUTH_PATTERN:-'(?i)api[ _-]?key'}
 
 die() { echo "council: $*" >&2; exit 2; }
@@ -61,6 +63,7 @@ find_bin() { # <覆盖变量值> <命令名> <备选路径...>
 }
 CODEX_BIN=$(find_bin "${COUNCIL_CODEX_BIN:-}" codex "$HOME/miniconda3/bin/codex" /opt/homebrew/bin/codex /usr/local/bin/codex)
 AGY_BIN=$(find_bin "${COUNCIL_AGY_BIN:-}" agy "$HOME/.local/bin/agy")
+SANDBOX_BIN=$(find_bin "${COUNCIL_SANDBOX_BIN:-}" sandbox-exec /usr/bin/sandbox-exec)
 
 # ======================================================================
 # 超时：perl 实现，子进程放进独立进程组；超时先 TERM 整组，宽限后 KILL；超时退出码 124
@@ -194,6 +197,7 @@ COUNCIL_DIR="$ROOT/.council"
 WT_ROOT=${COUNCIL_WORKTREE_ROOT:-$(dirname "$ROOT")/council-worktrees}
 COUNCIL_INIT_CMD=""
 COUNCIL_COPY_FILES=()
+COUNCIL_AGY_WRITABLE=()
 load_config() {
   if [ -f "$COUNCIL_DIR/config.sh" ]; then
     # shellcheck disable=SC1091
@@ -482,7 +486,18 @@ collect_and_commit() {
 任务：$ID" >> "$TASK_DIR/.$agent-r$round.log" 2>&1 \
     || { sset state=failed "result=提交失败"; print_summary failed "提交失败，见 $TASK_DIR/.$agent-r$round.log"; return 1; }
   sset state=finished "head=$(git -C "$WT" rev-parse HEAD)" "finished_at=$(now)" "result=已提交"
+  # 脚本自己复跑一次测试，不依赖执行者的自述；结果只用于汇报，不改变状态（合并时还会在最新代码上再跑）
+  local tr=""
+  if [ -n "$T_TEST" ] && [ "${COUNCIL_POSTCHECK:-1}" = 1 ]; then
+    local tl="$TASK_DIR/.test-r$round.log" trc
+    : > "$tl"
+    ( cd "$WT" && run_to "${COUNCIL_TIMEOUT:-1800}" /dev/null "$tl" - bash -c "$T_TEST" )
+    trc=$?
+    if [ "$trc" = 0 ]; then tr="通过"; else tr="失败（退出码 $trc，日志 $tl）"; fi
+    sset "test_result=$tr"
+  fi
   print_summary finished
+  [ -n "$tr" ] && echo "脚本复跑测试：$tr"
   return 0
 }
 link_report() { # <文件名>
@@ -519,21 +534,127 @@ agy_auth_ok() { # <日志...>：日志里必须能看出使用了 API 认证
   done
   return 1
 }
-# run_agy <超时> <工作目录> <prompt 文件> <输出> <日志> <settings JSON>
-run_agy() {
-  local t=$1 dir=$2 pf=$3 out=$4 log=$5 settings=$6 rc
-  local clilog="$log.cli"
-  : > "$clilog"
-  # shellcheck disable=SC2086
-  ( cd "$dir" && run_to "$t" /dev/null "$out" "$log" "$AGY_BIN" -p "$(cat "$pf")" --sandbox \
-      --settings "$settings" --log-file "$clilog" $AGY_ARGS )
-  rc=$?
-  [ "$rc" = 0 ] || return "$rc"
-  if ! agy_auth_ok "$log" "$clilog"; then
-    echo "[council] 日志里看不出使用了 API key 认证，判为失败" >> "$log"
-    return 86
-  fi
+# ======================================================================
+# agy 自动调用（auto / apikey 模式）：外层 macOS 系统沙箱 + 当次 --settings
+# 写入边界由 sandbox-exec 保证，不依赖 agy 自己的权限设置（第 3.2、11.2 节）
+# ======================================================================
+sbq() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+realdir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
+agy_profile() { # <输出文件> <可写目录（空 = 只读）>
+  local out=$1 w=$2 h p
+  h=$(realdir "$HOME")
+  {
+    echo '(version 1)'
+    echo '(allow default)'
+    echo '(deny file-write*)'
+    echo '(allow file-write*'
+    [ -n "$w" ] && echo "  (subpath $(sbq "$(realdir "$w")"))"
+    for p in "$h/.gemini" "$h/Library/Caches" "$h/Library/Application Support" /private/var/folders /private/tmp; do
+      echo "  (subpath $(sbq "$p"))"
+    done
+    if [ ${#COUNCIL_AGY_WRITABLE[@]} -gt 0 ]; then
+      for p in "${COUNCIL_AGY_WRITABLE[@]}"; do
+        case "$p" in "~/"*) p="$h/${p#\~/}" ;; esac
+        case "$p" in /*) echo "  (subpath $(sbq "$(realdir "$p")"))" ;; *) warn "COUNCIL_AGY_WRITABLE 只接受绝对路径或 ~/ 开头：$p" ;; esac
+      done
+    fi
+    echo '  (regex #"^/dev/"))'
+    echo "(deny file-write* (literal $(sbq "$h/.gemini/antigravity-cli/settings.json")))"
+    echo "(deny file-read* file-write* (subpath $(sbq "$h/.ssh")) (subpath $(sbq "$h/.aws")) (subpath $(sbq "$h/.gnupg")))"
+  } > "$out"
+}
+sandbox_ok() {
+  [ -n "$SANDBOX_BIN" ] || return 1
+  local p rc
+  p=$(mktemp "${TMPDIR:-/tmp}/council-sb.XXXXXX") || return 1
+  agy_profile "$p" ""
+  "$SANDBOX_BIN" -f "$p" /usr/bin/true >/dev/null 2>&1; rc=$?
+  rm -f "$p"
+  return $rc
+}
+AGY_REASON=""
+agy_available() { # auto / apikey 模式下能否自动调用 agy；原因放 AGY_REASON
+  AGY_REASON=""
+  case "$AGY_MODE" in
+    relay) AGY_REASON="接力模式下不自动调用 agy"; return 1 ;;
+    apikey) agy_guard || { AGY_REASON="API key 模式防误用检查未通过：$AGY_GUARD_REASON"; return 1; } ;;
+    auto) [ -n "$AGY_BIN" ] || { AGY_REASON="找不到 agy 命令（可设 COUNCIL_AGY_BIN）"; return 1; } ;;
+    *) AGY_REASON="COUNCIL_AGY_MODE 只能是 auto / relay / apikey"; return 1 ;;
+  esac
+  sandbox_ok || { AGY_REASON="系统沙箱 sandbox-exec 不可用，不能自动运行 agy"; return 1; }
   return 0
+}
+agy_settings_json() { # <用途 code|review|design> → 当次 --settings 的 JSON
+  U=$1 TESTCMD=${T_TEST:-} MODE=$AGY_MODE EXTRA=$AGY_SETTINGS perl -MJSON::PP -e '
+    my @allow = map { "command($_)" } ("git status", "git diff", "git log", "git show");
+    push @allow, "command($ENV{TESTCMD})" if $ENV{U} eq "code" && length $ENV{TESTCMD};
+    my $s = { enableTerminalSandbox => JSON::PP::false, permissions => { allow => \@allow } };
+    $s->{modelProvider} = "gemini" if $ENV{MODE} eq "apikey";
+    if (length $ENV{EXTRA}) {
+      my $e = eval { JSON::PP->new->utf8(0)->decode($ENV{EXTRA}) };
+      die "COUNCIL_AGY_SETTINGS 不是合法的 JSON 对象\n" unless ref $e eq "HASH";
+      for my $k (keys %$e) {
+        if ($k eq "permissions" && ref $e->{$k} eq "HASH") {
+          push @{ $s->{permissions}{$_} }, @{ $e->{$k}{$_} } for keys %{ $e->{$k} };
+        } else { $s->{$k} = $e->{$k} }
+      }
+    }
+    print JSON::PP->new->utf8(0)->canonical->encode($s);'
+}
+PERL_AGY_JSON='
+use strict; use JSON::PP;
+my ($in, $out) = @ARGV;
+open my $h, "<", $in or do { print STDERR "[council] 没有 agy 输出\n"; exit 1 };
+local $/; my $raw = <$h>; $raw = "" unless defined $raw;
+my $j = eval { JSON::PP->new->utf8(0)->decode($raw) };
+if (!$j) { for my $l (reverse split /\n/, $raw) { next unless $l =~ /^\s*\{/; $j = eval { JSON::PP->new->utf8(0)->decode($l) }; last if $j } }
+if (ref $j ne "HASH") { print STDERR "[council] agy 输出不是 JSON\n"; exit 1 }
+my $st = defined $j->{status} ? $j->{status} : "";
+my $r = defined $j->{response} ? $j->{response} : "";
+if ($st ne "SUCCESS") { print STDERR "[council] agy status=$st", ($j->{error} ? " error=" . (ref $j->{error} ? encode_json($j->{error}) : $j->{error}) : ""), "\n"; exit 1 }
+if ($r !~ /\S/) { print STDERR "[council] agy 回复为空（常见原因：需要的权限在无头模式下被自动拒绝）\n"; exit 1 }
+open my $o, ">", $out or die; print $o $r; print $o "\n" unless $r =~ /\n\z/; close $o;
+'
+# run_agy <用途 code|review|design> <超时> <工作目录> <prompt 文件> <输出> <日志> <可写目录（空 = 只读）>
+# 退出码：0 成功；124 超时；86 看不出用了 API key；87 系统沙箱不可用；88 agy 没给出有效结果
+run_agy() {
+  local use=$1 t=$2 dir=$3 pf=$4 out=$5 log=$6 wdir=$7 rc model settings prof json clilog=""
+  prof="$log.sb"; json="$log.json"
+  : >> "$log"
+  agy_profile "$prof" "$wdir"
+  if ! "$SANDBOX_BIN" -f "$prof" /usr/bin/true >/dev/null 2>&1; then
+    echo "[council] sandbox-exec 不可用，拒绝在没有系统沙箱的情况下运行 agy" >> "$log"; return 87
+  fi
+  settings=$(agy_settings_json "$use" 2>>"$log") || return 88
+  if [ "$use" = design ]; then model=$AGY_DESIGN_MODEL; else model=$AGY_CODE_MODEL; fi
+  set -- "$AGY_BIN" -p "$(cat "$pf")"
+  [ -n "$model" ] && set -- "$@" --model "$model"
+  set -- "$@" --settings "$settings" --output-format json
+  if [ "$AGY_MODE" = apikey ]; then
+    clilog=$(mktemp "${TMPDIR:-/tmp}/council-agy-log.XXXXXX")
+    set -- "$@" --log-file "$clilog"
+  fi
+  rm -f "$out"
+  # shellcheck disable=SC2086
+  ( cd "$dir" && export GIT_OPTIONAL_LOCKS=0 && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $AGY_ARGS )
+  rc=$?
+  if [ -n "$clilog" ]; then
+    if [ "$rc" = 0 ] && ! agy_auth_ok "$log" "$clilog"; then
+      echo "[council] 日志里看不出使用了 API key 认证，判为失败" >> "$log"; rc=86
+    fi
+    cat "$clilog" >> "$log" 2>/dev/null; rm -f "$clilog"
+  fi
+  [ "$rc" = 0 ] || return "$rc"
+  perl -e "$PERL_AGY_JSON" "$json" "$out" 2>> "$log" || return 88
+  return 0
+}
+agy_fail_reason() { # <退出码> <日志> → 一句话
+  case "$1" in
+    86) echo "日志里看不出使用了 API key 认证" ;;
+    87) echo "系统沙箱 sandbox-exec 不可用" ;;
+    88) echo "agy 没有给出有效结果（status 不是 SUCCESS 或回复为空）" ;;
+    *) echo "退出码 $1" ;;
+  esac
 }
 
 # ======================================================================
@@ -551,6 +672,11 @@ build_task_prompt() { # <agent>
 3. 完成后运行任务单 test 字段的测试命令${T_TEST:+：$T_TEST}，修到通过为止；确实无法通过时在报告里说明。
 4. 你最后的回复就是本轮报告。第一行写"任务 $ID 第 $ROUND 轮"，然后写：改了什么、测试结果、未解决的问题、对契约的疑问。
 EOF
+  if [ "$agent" = agy ]; then
+    echo "   同时把同样的报告写入 .council-task/agy-report-r$ROUND.md。这是无头调用，不会有人回答你的问题，不要等待确认。"
+    echo "5. 运行环境：你已经在系统沙箱里，只能写当前 worktree。运行命令时不要再用终端沙箱（BypassSandbox: true），否则会报 sandbox_apply: Operation not permitted。"
+    echo "   只有这些命令会被允许：${T_TEST:+测试命令 \`$T_TEST\`（必须原样运行，不要加参数或改写）、}git status、git diff、git log、git show。读文件请用读文件工具。"
+  fi
   if [ "$ROUND" -gt 1 ] && [ -f "$TASK_DIR/feedback-r$prev.md" ]; then
     cat <<EOF
 5. 这是返工。只修下面返工意见（.council-task/feedback-r$prev.md）提到的问题，并在报告里逐条回应。
@@ -572,8 +698,8 @@ cmd_task() {
   case "$agent" in
     codex) [ -n "$CODEX_BIN" ] || die "找不到 codex 命令（可设 COUNCIL_CODEX_BIN）" ;;
     agy)
-      [ "$AGY_MODE" = apikey ] || die "接力模式下 agy 不能自动运行；请用 council.sh prepare agy <任务>（或设置 COUNCIL_AGY_MODE=apikey）"
-      agy_guard || die "API key 模式防误用检查未通过：$AGY_GUARD_REASON" ;;
+      [ "$AGY_MODE" != relay ] || die "接力模式下 agy 不能自动运行；请用 council.sh prepare agy <任务>"
+      agy_available || die "不能自动运行 agy：$AGY_REASON。可以用 council.sh prepare agy <任务> 接力，或改派给 codex" ;;
     claude) die "Claude 子线程用 Claude Code 原生子 agent（worktree 隔离），不经过 council.sh" ;;
     *) die "未知执行者：$agent" ;;
   esac
@@ -593,16 +719,26 @@ cmd_task() {
     run_to "$t" "$pf" "$LOG" - "$CODEX_BIN" exec -s workspace-write -C "$WT" -o "$TASK_DIR/$rep" $net $(codex_model_args code) $CODEX_ARGS -
     rc=$?
   else
-    local wtp; wtp=$(cd "$WT" && pwd -P)
-    run_agy "$t" "$WT" "$pf" "$TASK_DIR/$rep" "$LOG" "${AGY_WRITE_SETTINGS//\{\{WORKTREE\}\}/$wtp}"
+    run_agy code "$t" "$WT" "$pf" "$TASK_DIR/$rep" "$LOG" "$WT"
     rc=$?
+    # 优先收 agy 按 skill 写的报告文件（开头的 id 和轮次要对），否则用它的最终回复
+    local rf="$WT/.council-task/agy-report-r$ROUND.md"
+    if [ "$rc" = 0 ]; then
+      if [ -s "$rf" ] && perl -e "$PERL_REPORT_HDR" "$rf" "$ID" "$ROUND"; then
+        cp "$rf" "$TASK_DIR/$rep"
+      else
+        echo "[council] 没有有效的 .council-task/agy-report-r$ROUND.md，改用最终回复作为报告" >> "$LOG"
+      fi
+    fi
   fi
   ON_ABORT=""
   sset "exit_code=$rc" "ended_at=$(now)"
   if [ "$rc" = 124 ]; then
     sset state=timeout "result=超时 ${t}s"; print_summary timeout "超时 ${t}s，进程组已结束；日志 $LOG"; return 1
-  elif [ "$rc" = 86 ]; then
-    sset state=failed "result=日志里看不出使用了 API key 认证"; print_summary failed "日志里看不出使用了 API key 认证；日志 $LOG"; return 1
+  elif [ "$agent" = agy ] && [ "$rc" != 0 ]; then
+    local why; why=$(agy_fail_reason "$rc")
+    sset state=failed "result=$why"; print_summary failed "$why；日志 $LOG"
+    grep -h 'auto-denied\|^\[council\]' "$LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'; return 1
   elif [ "$rc" != 0 ]; then
     sset state=failed "result=退出码 $rc"; print_summary failed "退出码 $rc；日志 $LOG"
     tail -n 5 "$LOG" | sed 's/^/    /'; return 1
@@ -612,6 +748,9 @@ cmd_task() {
   fi
   link_report "$rep"
   sset state=done "report=$TASK_DIR/$rep"
+  if [ "$agent" = agy ] && grep -q 'auto-denied' "$LOG" 2>/dev/null; then
+    echo "注意：agy 有工具调用在无头模式下被自动拒绝，见日志 $LOG"
+  fi
   collect_and_commit
 }
 
@@ -783,7 +922,7 @@ cmd_review_task() {
     [ "$a" = "$agent" ] && continue
     case "$a" in
       codex) [ -n "$CODEX_BIN" ] && auto="$auto codex" || warn "找不到 codex 命令，跳过" ;;
-      agy) if agy_guard; then auto="$auto agy"; elif [ "$AGY_MODE" = apikey ]; then warn "agy 跳过：$AGY_GUARD_REASON"; fi ;;
+      agy) if agy_available; then auto="$auto agy"; elif [ "$AGY_MODE" != relay ]; then warn "agy 跳过：$AGY_REASON"; fi ;;
       claude) ;;
       *) warn "跳过不支持的审查者：$a" ;;
     esac
@@ -797,8 +936,12 @@ cmd_review_task() {
     echo "任务：$ID  轮次：$ROUND"
     echo "状态：review-pending（跳过执行者 $agent 后没有可自动调用的审查者；这不算审查通过）"
     echo "审查提示：$p"
-    echo "交给 agy：在该任务的 worktree（$WT）里对 Antigravity 说：审查任务 $ID"
-    echo "agy 写完后再运行 council.sh review --task $ID 收回；或由 Claude 主线程自己审，合并时加 --self-reviewed"
+    if [ "$AGY_MODE" = relay ] && [ "$agent" != agy ]; then
+      echo "交给 agy：在该任务的 worktree（$WT）里对 Antigravity 说：审查任务 $ID"
+      echo "agy 写完后再运行 council.sh review --task $ID 收回；或由 Claude 主线程自己审，合并时加 --self-reviewed"
+    else
+      echo "由 Claude 主线程自己审，合并时加 --self-reviewed；另一个模型恢复可用后也可以重新运行 review --task"
+    fi
     return 1
   fi
 
@@ -813,7 +956,7 @@ cmd_review_task() {
         # shellcheck disable=SC2086
         run_to "$t" "$pf" "$log" - "$CODEX_BIN" exec -s read-only -C "$WT" -o "$out" $(codex_model_args code) $CODEX_ARGS -
       else
-        run_agy "$t" "$WT" "$pf" "$out" "$log" "$AGY_SETTINGS"
+        run_agy review "$t" "$WT" "$pf" "$out" "$log" ""
       fi
       echo $? > "$log.status"
     ) &
@@ -1106,14 +1249,14 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
         ) &
         launched="$launched codex"; echo "已启动 codex" ;;
       agy)
-        if [ "$AGY_MODE" != apikey ]; then
-          [ "$MODE" = review ] && echo "跳过 agy：接力模式下不自动调用"
+        if ! agy_available; then
+          if [ "$AGY_MODE" != relay ] || [ "$MODE" = review ]; then echo "跳过 agy：$AGY_REASON"; fi
           continue
         fi
-        if ! agy_guard; then echo "跳过 agy：$AGY_GUARD_REASON"; continue; fi
         rm -f "$out" "$log.status"
-        ( run_agy "$t" "$ROOT" "$prompt" "$out" "$log" "$AGY_SETTINGS"; echo $? > "$log.status" ) &
-        launched="$launched agy"; echo "已启动 agy（API key 模式）" ;;
+        local use=design; [ "$MODE" = review ] && use=review
+        ( run_agy "$use" "$t" "$ROOT" "$prompt" "$out" "$log" ""; echo $? > "$log.status" ) &
+        launched="$launched agy"; echo "已启动 agy（$AGY_MODE 模式，只读）" ;;
       *) echo "跳过 $a：不支持（可选 codex / agy；Claude 由主线程自己参与）" ;;
     esac
   done
@@ -1131,7 +1274,7 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
     if [ "$s" = 0 ] && [ -s "$out" ]; then echo "  ✓ $a → $out"; ok=$((ok + 1))
     else
       [ "$s" = 124 ] && s="124，超时"
-      [ "$s" = 86 ] && s="86，看不出使用了 API key 认证"
+      case "$s" in 86|87|88) [ "$a" = agy ] && s="$s，$(agy_fail_reason "$s")" ;; esac
       echo "  ✗ $a 失败（退出码 $s），日志：$log"
       tail -n 5 "$log" 2>/dev/null | sed 's/^/      /'
     fi
@@ -1179,18 +1322,18 @@ cmd_design_like() {
       [ -f "$DIR/brief.md" ] || die "缺少 $DIR/brief.md（评审现成文档请用 --doc <文件>）"
       build_design_prompt > "$prompt"
     fi
-    write_agy_relay_prompt "$prompt" agy-prompt.md agy.md
+    [ "$AGY_MODE" = relay ] && write_agy_relay_prompt "$prompt" agy-prompt.md agy.md
     SUFFIX=""
   else
     [ -f "$DIR/synthesis.md" ] || die "critique 需要先写好 $DIR/synthesis.md"
     [ -f "$DIR/brief.md" ] || [ -f "$DIR/.document.md" ] || die "缺少 $DIR/brief.md"
     build_critique_prompt > "$prompt"
-    write_agy_relay_prompt "$prompt" agy-critique-prompt.md agy-critique.md
+    [ "$AGY_MODE" = relay ] && write_agy_relay_prompt "$prompt" agy-critique-prompt.md agy-critique.md
     SUFFIX="-critique"
   fi
   local rc=0
   readonly_run "$prompt" || rc=$?
-  if [ "$AGY_MODE" != apikey ]; then
+  if [ "$AGY_MODE" = relay ] && case " $AGENTS " in *" agy "*) true ;; *) false ;; esac; then
     if [ "$MODE" = design ]; then
       echo "agy 想参与会审：在 Antigravity 里打开本仓库，说“参与会审 $DIR”（提示文件 $DIR/agy-prompt.md）"
     else
@@ -1258,6 +1401,10 @@ case "$CMD" in
       cmd_review_tree "$@"
     fi ;;
   design|critique) cmd_design_like "$CMD" "$@" ;;
+  __agy-profile)  # 内部：生成 agy 的系统沙箱配置（测试用）<输出> <可写目录或空>
+    [ $# -ge 1 ] || die "用法：council.sh __agy-profile <输出> [可写目录]"
+    [ "$IN_GIT" = 1 ] && load_config
+    agy_profile "$1" "${2:-}" ;;
   -h|--help|help) usage ;;
   *) die "未知命令：$CMD" ;;
 esac
