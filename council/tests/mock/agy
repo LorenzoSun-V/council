@@ -9,6 +9,11 @@
 set -u
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 mkdir -p "$state"
+# doctor 用到的只读子命令，不计入调用记录
+case "${1:-}" in
+  --version) echo "0.0-mock"; exit 0 ;;
+  models) [ -n "${MOCK_AGY_MODELS_FAIL:-}" ] && exit 1; printf "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n"; exit 0 ;;
+esac
 { printf 'agy'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
 { echo "GEMINI_API_KEY=${GEMINI_API_KEY:+set}"; echo "PWD=$PWD"; echo "GIT_OPTIONAL_LOCKS=${GIT_OPTIONAL_LOCKS:-}"; echo "COUNCIL_AGY_SANDBOX=${COUNCIL_AGY_SANDBOX:-}"; } > "$state/agy-env.txt"
 prompt="" fmt=text settings="" model=""

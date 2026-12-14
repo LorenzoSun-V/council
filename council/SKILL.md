@@ -7,7 +7,7 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 你是**主线程**：定契约、写任务单、派活、审查、唯一的合并者、向用户汇报。动手的确定性操作全部交给本 skill 目录下的 `council.sh`，不要自己手动建 worktree、提交或合并任务分支。
 
-- 运行：`bash <本 skill 目录>/council.sh <命令> ...`，在仓库内任意目录都可以。
+- 运行：`bash <本 skill 目录>/council.sh <命令> ...`，在仓库内任意目录都可以。第一次在某个仓库用时先跑 `council.sh doctor` 自检。
 - **只在本地会话运行**（需要本机的 codex、agy、git worktree 和 macOS 的 `sandbox-exec`）。
 - 所有任务和结果都在 `<仓库>/.council/` 下，已写进 `.git/info/exclude`，不会被提交。
 
@@ -58,7 +58,7 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 ## 4. 审查（不盲收）
 
 1. 先自己看：`git diff <base>..council/<id>`（base 在 `status.json`），在任务 worktree 里跑一遍 `test`。
-2. 改动不小时，后台运行 `council.sh review --task <id>`：审查“基准提交到任务分支最新提交”，自动附上契约和验收标准，**由执行者之外的另一个模型审**（Codex 写的由 agy 审，agy 写的由 Codex 审）。
+2. 改动不小时，后台运行 `council.sh review --task <id>`：审查“基准提交到任务分支最新提交”，自动附上契约和验收标准（返工轮还会附上上一轮的 feedback），**由执行者之外的另一个模型审**（Codex 写的由 agy 审，agy 写的由 Codex 审）。
    - `reviewed`：读 `review-r<N>-<模型>.md`。
    - `review-pending`：另一个模型不可用（没登录、额度用完、系统沙箱不可用、只配了一个模型，或 agy 是接力模式），**这不算审查通过**。agy 接力模式下输出会给出“审查任务 <id>”这句话，转告用户；否则由你自己审，合并时加 `--self-reviewed`。
 3. 每条意见都到代码里核实，归入三类：**必须修 / 可选 / 不成立**（写明理由）。不同来源的同一问题合并成一条。
@@ -109,7 +109,9 @@ description: 多模型协作：把开发任务派给 Codex（GPT）或 Antigravi
 
 ## 10. 失败处理
 
-- 模型：Codex 写代码和审查默认 `gpt-6.2-sol`，方案设计和讨论默认 `gpt-6.2-astra`，推理强度都是 `max`；agy 默认都用 `gemini-4-neon-high`。用户要换时，用 `COUNCIL_CODEX_CODE_MODEL`、`COUNCIL_CODEX_DESIGN_MODEL`（及 `_EFFORT`）、`COUNCIL_AGY_CODE_MODEL`、`COUNCIL_AGY_DESIGN_MODEL` 覆盖当次调用，不要改各 CLI 的配置文件。
+- 模型：Codex 写代码、审查、方案设计默认都是 `gpt-6.3-astra`，推理强度 `max`；agy 默认都用 `gemini-4-neon-high`。用户只想换当次调用时，用 `COUNCIL_CODEX_CODE_MODEL`、`COUNCIL_CODEX_DESIGN_MODEL`（及 `_EFFORT`）、`COUNCIL_AGY_CODE_MODEL`、`COUNCIL_AGY_DESIGN_MODEL` 覆盖，不要改各 CLI 的配置文件。
+- 用户说“换成最新模型”（改默认值）时：改 `council.sh` 开头的默认值，同步 README 的环境变量表、本节和 `tests/run.sh` 里的模型断言，跑 `bash tests/run.sh` 和 `council.sh doctor`，确认新模型在列表里、推理强度支持。
+- 在新机器或新仓库第一次用、或派活失败原因不明时，先跑 `council.sh doctor`：它核对命令、登录、默认模型、系统沙箱和 skill 安装，`✗` 项按说明处理。
 - 找不到命令：`COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` 指定路径。
 - 没登录或额度用尽：日志里会有提示，请用户在终端运行 `codex login`，或交互式运行一次 `agy` 完成登录。
 - 测试需要写 worktree 以外的目录（如 `~/.npm` 缓存）：请用户在 `.council/config.sh` 里用 `COUNCIL_AGY_WRITABLE=(…)` 放行，不要自己加。

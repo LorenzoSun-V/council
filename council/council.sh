@@ -17,6 +17,8 @@
 #   council.sh design   <目录>                   方案会审：目录里要有 brief.md
 #   council.sh design   [<目录>] --doc <文件>     评审现成文档：找问题、提修改建议
 #   council.sh critique <目录>                   挑战 synthesis.md
+# 自检：
+#   council.sh doctor                            命令、登录、默认模型、系统沙箱、skill 安装
 #
 # <任务> 可以是任务目录路径，也可以是 .council/tasks/ 下的任务 id。
 # 环境变量见 README.md（COUNCIL_AGENTS、COUNCIL_AGY_MODE、COUNCIL_TIMEOUT 等）。
@@ -29,10 +31,11 @@ AGY_MODE=${COUNCIL_AGY_MODE:-auto}
 KILL_GRACE=${COUNCIL_KILL_GRACE:-5}
 MAX_DIFF=${COUNCIL_MAX_DIFF_BYTES:-200000}
 CODEX_ARGS=${COUNCIL_CODEX_ARGS:-}
-# 按用途选 Codex 模型和推理强度；设为空字符串表示沿用 ~/.codex/config.toml 的默认值
-CODE_MODEL=${COUNCIL_CODEX_CODE_MODEL-gpt-6.2-sol}
+# 按用途选 Codex 模型和推理强度；设为空字符串表示沿用 ~/.codex/config.toml 的默认值。
+# 默认用各家最新的模型；用户说换模型时改这里，同步 README、SKILL.md 和 tests/run.sh，再跑 doctor 核对
+CODE_MODEL=${COUNCIL_CODEX_CODE_MODEL-gpt-6.3-astra}
 CODE_EFFORT=${COUNCIL_CODEX_CODE_EFFORT-max}
-DESIGN_MODEL=${COUNCIL_CODEX_DESIGN_MODEL-gpt-6.2-astra}
+DESIGN_MODEL=${COUNCIL_CODEX_DESIGN_MODEL-gpt-6.3-astra}
 DESIGN_EFFORT=${COUNCIL_CODEX_DESIGN_EFFORT-max}
 codex_model_args() { # code|design → -c model=... -c model_reasoning_effort=...
   local m e
@@ -51,7 +54,7 @@ AGY_AUTH_PATTERN=${COUNCIL_AGY_AUTH_PATTERN:-'(?i)api[ _-]?key'}
 die() { echo "council: $*" >&2; exit 2; }
 warn() { echo "council: $*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
-usage() { sed -n '2,23p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
 now() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
 find_bin() { # <覆盖变量值> <命令名> <备选路径...>
@@ -195,6 +198,8 @@ fi
 COUNCIL_DIR="$ROOT/.council"
 # worktree 默认建在项目所在磁盘：<项目上一级目录>/council-worktrees/（不放到内置盘的 HOME 下）
 WT_ROOT=${COUNCIL_WORKTREE_ROOT:-$(dirname "$ROOT")/council-worktrees}
+# 合并重复的 /、去掉末尾的 /：TMPDIR 这类以 / 结尾的路径拼出来会带 //，记录的路径就和工具看到的对不上
+WT_ROOT=$(printf '%s' "$WT_ROOT" | tr -s /); [ "$WT_ROOT" = / ] || WT_ROOT=${WT_ROOT%/}
 COUNCIL_INIT_CMD=""
 COUNCIL_COPY_FILES=()
 COUNCIL_AGY_WRITABLE=()
@@ -886,6 +891,12 @@ EOF
       fi
     done
   fi
+  # 返工轮：附上主线程上一轮的返工意见，让审查者逐条核对是否改到（任务单之外的新要求都写在这里）
+  local fb="$TASK_DIR/feedback-r$((ROUND - 1)).md"
+  if [ "$ROUND" -gt 1 ] && [ -f "$fb" ]; then
+    printf '\n===== 主线程第 %s 轮的返工意见（本轮应逐条落实，请核对每条是否改到、改对）=====\n' "$((ROUND - 1))"
+    cat "$fb"
+  fi
   if [ -e "$TASK_DIR/report-latest.md" ]; then
     printf '\n===== 执行者报告 =====\n'; cat "$TASK_DIR/report-latest.md"
   fi
@@ -1386,6 +1397,83 @@ cmd_review_tree() {
 }
 
 # ======================================================================
+# 自检：命令、登录、默认模型、系统沙箱、skill 安装（只读，不碰 ~/.codex、~/.gemini 里的文件）
+# ======================================================================
+DOC_BAD=0
+doc_line() { # ok|warn|bad <项目> <说明>
+  local mark
+  case "$1" in ok) mark="✓" ;; warn) mark="!" ;; *) mark="✗"; DOC_BAD=1 ;; esac
+  printf '%s %s：%s\n' "$mark" "$2" "$3"
+}
+doc_sev() { case " $AGENTS " in *" $1 "*) echo bad ;; *) echo warn ;; esac; } # 没配的模型只提示
+doc_run() { : > "$1"; local out=$1; shift; run_to 60 /dev/null "$out" - "$@"; }
+doc_link() { # <名称> <链接> <应指向的目录>
+  if [ ! -e "$2" ]; then doc_line warn "$1" "未安装（见 README「安装」）"
+  elif [ "$(realdir "$2")" = "$(realdir "$3")" ]; then doc_line ok "$1" "$2"
+  else doc_line warn "$1" "$2 指向 $(realdir "$2")，不是 $(realdir "$3")"; fi
+}
+cmd_doctor() {
+  local tmp here gv use m e r
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/council-doctor.XXXXXX") || die "建不了临时目录"
+  here=$(cd "$(dirname "$SELF")" && pwd -P)
+  [ "$IN_GIT" = 1 ] && load_config
+  gv=$(git --version 2>/dev/null | sed -n 's/^git version \([0-9]*\.[0-9]*\).*/\1/p')
+  if [ -z "$gv" ]; then doc_line bad git "找不到 git"
+  elif [ "$(printf '%s\n2.31\n' "$gv" | sort -t. -k1,1n -k2,2n | head -1)" = 2.31 ]; then doc_line ok git "$gv"
+  else doc_line bad git "$gv，需要 2.31 以上"; fi
+  # Codex：命令、登录、默认模型和推理强度在 codex debug models 里
+  if [ -z "$CODEX_BIN" ]; then doc_line "$(doc_sev codex)" codex "找不到 codex 命令（可设 COUNCIL_CODEX_BIN）"
+  else
+    doc_run "$tmp/cv" "$CODEX_BIN" --version
+    doc_line ok codex "$(head -1 "$tmp/cv") · $CODEX_BIN"
+    if doc_run "$tmp/cl" "$CODEX_BIN" login status; then doc_line ok "codex 登录" "$(head -1 "$tmp/cl")"
+    else doc_line "$(doc_sev codex)" "codex 登录" "没登录：请在终端运行 codex login"; fi
+    if doc_run "$tmp/cm" "$CODEX_BIN" debug models; then
+      for use in code design; do
+        if [ $use = design ]; then m=$DESIGN_MODEL e=$DESIGN_EFFORT; else m=$CODE_MODEL e=$CODE_EFFORT; fi
+        if [ $use = design ]; then use="Codex 会审"; else use="Codex 写代码/审查"; fi
+        [ -n "$m" ] || { doc_line ok "$use" "沿用 ~/.codex 的默认模型"; continue; }
+        r=$(M=$m E=$e perl -MJSON::PP -0777 -ne 's/^[^{]*//s; my $j = eval { JSON::PP->new->utf8->decode($_) } or do { print "parse"; exit };
+          my ($x) = grep { $_->{slug} eq $ENV{M} } @{$j->{models} || []};
+          print !$x ? "missing" : ($ENV{E} eq "" || grep { $_->{effort} eq $ENV{E} } @{$x->{supported_reasoning_levels} || []}) ? "ok" : "effort"' "$tmp/cm")
+        case "$r" in
+          ok) doc_line ok "$use" "$m / ${e:-默认强度}" ;;
+          missing) doc_line "$(doc_sev codex)" "$use" "$m 不在 codex debug models 列表里" ;;
+          effort) doc_line "$(doc_sev codex)" "$use" "$m 不支持推理强度 $e" ;;
+          *) doc_line warn "$use" "读不懂 codex debug models 的输出，没有核对 $m" ;;
+        esac
+      done
+    else doc_line warn "Codex 模型" "codex debug models 失败，没有核对默认模型"; fi
+  fi
+  # agy：命令、默认模型（agy models 需要已登录）、外层系统沙箱
+  if [ -z "$AGY_BIN" ]; then doc_line "$(doc_sev agy)" agy "找不到 agy 命令（可设 COUNCIL_AGY_BIN）"
+  else
+    doc_run "$tmp/av" "$AGY_BIN" --version
+    doc_line ok agy "$(head -1 "$tmp/av") · $AGY_BIN · 模式 $AGY_MODE"
+    if doc_run "$tmp/am" "$AGY_BIN" models; then
+      for use in code design; do
+        if [ $use = design ]; then m=$AGY_DESIGN_MODEL use="agy 会审"; else m=$AGY_CODE_MODEL use="agy 写代码/审查"; fi
+        if [ -z "$m" ]; then doc_line ok "$use" "沿用 agy 的全局默认模型"
+        elif awk -v m="$m" '$1 == m { f = 1 } END { exit !f }' "$tmp/am"; then doc_line ok "$use" "$m"
+        else doc_line "$(doc_sev agy)" "$use" "$m 不在 agy models 列表里"; fi
+      done
+    else doc_line "$(doc_sev agy)" "agy 登录" "agy models 失败：可能没登录，交互式运行一次 agy 完成登录"; fi
+  fi
+  if [ "$AGY_MODE" = relay ]; then doc_line ok "系统沙箱" "接力模式不需要"
+  elif sandbox_ok; then doc_line ok "系统沙箱" "$SANDBOX_BIN"
+  else doc_line "$(doc_sev agy)" "系统沙箱" "sandbox-exec 不可用，agy 不能自动运行"; fi
+  doc_link "Claude skill" "$HOME/.claude/skills/council" "$here"
+  doc_link "agy skill" "$HOME/.gemini/config/skills/council-worker" "$here/../council-worker"
+  if [ "$IN_GIT" = 1 ]; then
+    doc_line ok "仓库" "$ROOT（worktree 放在 $WT_ROOT）"
+    [ -f "$COUNCIL_DIR/config.sh" ] && doc_line ok "项目配置" "$COUNCIL_DIR/config.sh" || doc_line ok "项目配置" "没有 .council/config.sh（可选）"
+  else doc_line warn "仓库" "不在 git 仓库里：只能用 design --doc"; fi
+  rm -rf "$tmp"
+  echo
+  if [ "$DOC_BAD" = 0 ]; then echo "自检通过（! 是提示，不影响使用）"; else echo "有 ✗ 项，按说明处理后再派活"; return 1; fi
+}
+
+# ======================================================================
 # 入口
 # ======================================================================
 CMD=${1:-}
@@ -1406,6 +1494,7 @@ case "$CMD" in
       cmd_review_tree "$@"
     fi ;;
   design|critique) cmd_design_like "$CMD" "$@" ;;
+  doctor)   cmd_doctor ;;
   __agy-profile)  # 内部：生成 agy 的系统沙箱配置（测试用）<输出> <可写目录或空>
     [ $# -ge 1 ] || die "用法：council.sh __agy-profile <输出> [可写目录]"
     [ "$IN_GIT" = 1 ] && load_config

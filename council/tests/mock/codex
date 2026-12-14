@@ -7,6 +7,14 @@
 set -u
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 mkdir -p "$state"
+# doctor 用到的只读子命令，不计入调用记录
+case "${1:-}" in
+  --version) echo "codex-cli 0.0-mock"; exit 0 ;;
+  login) [ "${MOCK_CODEX_LOGGED_OUT:-}" = 1 ] && { echo "Not logged in"; exit 1; }; echo "Logged in using ChatGPT"; exit 0 ;;
+  debug) if [ -n "${MOCK_CODEX_MODELS:-}" ]; then echo "$MOCK_CODEX_MODELS"
+         else echo '{"models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"high"},{"effort":"max"}]}]}'; fi
+         exit 0 ;;
+esac
 { printf 'codex'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
 
 dir="" out="" sandbox="" sub=exec

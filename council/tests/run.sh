@@ -9,7 +9,8 @@ TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
 COUNCIL="$(cd "$TESTS_DIR/.." && pwd)/council.sh"
 MOCKS="$TESTS_DIR/mock"
 chmod +x "$MOCKS/codex" "$MOCKS/agy" "$MOCKS/sandbox-exec"
-ROOT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/council-tests.XXXXXX")
+TMPROOT=${TMPDIR:-/tmp}; TMPROOT=${TMPROOT%/}   # macOS 的 TMPDIR 以 / 结尾，拼出来会带 //
+ROOT_TMP=$(mktemp -d "$TMPROOT/council-tests.XXXXXX")
 REAL_HOME=$HOME
 
 # 清掉可能影响结果的外部变量
@@ -205,6 +206,10 @@ t_rework_and_reuse() {
   assert_eq "$(git -C "$REPO" rev-parse council/rw~1)" "$c1" "第二轮应提交在第一轮之上"
   assert_eq "$(st "$d" base)" "$(git -C "$REPO" rev-parse main)" "基准提交不应随轮次变化"
   assert_eq "$(st "$d" round_base)" "$c1"
+  # 返工后的交叉审查要带上上一轮的返工意见
+  c review --task .council/tasks/rw; assert_rc 0
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "第 1 轮的返工意见"
+  assert_contains "$MOCK_STATE/agy-prompt-last.txt" "请把 r1 改成 r2"
 }
 
 # 依次跑多个范围检查用例。scope：web/src/login/ 和中文目录；契约位于 scope 内
@@ -686,31 +691,35 @@ t_review_worktree() {
 
 t_codex_model_selection() {
   setup
-  local sol='[-c] [model="gpt-6.2-sol"] [-c] [model_reasoning_effort="max"]'
-  local astra='[-c] [model="gpt-6.2-astra"] [-c] [model_reasoning_effort="max"]'
+  local sol='[-c] [model="gpt-6.3-astra"] [-c] [model_reasoning_effort="max"]'
+  local astra=$sol   # 写代码、审查、会审现在都默认 gpt-6.3-astra max
   mk_task md agy '' web/src/login/
   c prepare agy .council/tasks/md
   ( cd "$(wt md)" && echo n > web/src/login/n.js && printf '任务 md 第 1 轮\n' > .council-task/agy-report-r1.md )
   c finish .council/tasks/md; assert_rc 0
   c review --task .council/tasks/md; assert_rc 0
-  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[read-only]' || fail "审查应默认用 gpt-6.2-sol max"
+  assert_not_contains "$MOCK_STATE/codex-prompt-last.txt" "返工意见"
+  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[read-only]' || fail "审查应默认用 gpt-6.3-astra max"
   mk_task mc codex '' web/src/login/
   export MOCK_CODEX_ACTION='echo n > web/src/login/m.js'
   c task codex .council/tasks/mc; assert_rc 0
-  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[workspace-write]' || fail "派活应默认用 gpt-6.2-sol max"
+  grep -F "$sol" "$MOCK_STATE/calls.log" | grep -qF '[workspace-write]' || fail "派活应默认用 gpt-6.3-astra max"
   mkdir -p "$REPO/.council/dz"; printf 'brief\n' > "$REPO/.council/dz/brief.md"
   c design .council/dz; assert_rc 0
-  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$astra" || fail "会审应默认用 gpt-6.2-astra max"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$astra" || fail "会审应默认用 gpt-6.3-astra max"
   echo change >> "$REPO/web/src/other.js"
   c review; assert_rc 0
-  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$sol" || fail "工作区审查应用 gpt-6.2-sol max"
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$sol" || fail "工作区审查应用 gpt-6.3-astra max"
   # 设为空 → 不传，沿用 config.toml；COUNCIL_CODEX_ARGS 仍然追加在后面
   COUNCIL_CODEX_DESIGN_MODEL= COUNCIL_CODEX_DESIGN_EFFORT= COUNCIL_CODEX_ARGS='-c x=1' c design .council/dz
   assert_rc 0
   grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF 'model' && fail "设为空时不应传模型参数"
   grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF '[-c] [x=1]' || fail "COUNCIL_CODEX_ARGS 应追加"
-  COUNCIL_CODEX_DESIGN_MODEL=gpt-6.1-terra COUNCIL_CODEX_DESIGN_EFFORT=high c critique .council/dz 2>/dev/null
-  true
+  # 两个用途的默认值相同，但仍能分别覆盖
+  COUNCIL_CODEX_DESIGN_MODEL=gpt-6.1-terra COUNCIL_CODEX_DESIGN_EFFORT=high c design .council/dz; assert_rc 0
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF '[model="gpt-6.1-terra"] [-c] [model_reasoning_effort="high"]' || fail "会审模型应能单独覆盖"
+  COUNCIL_CODEX_DESIGN_MODEL=gpt-6.1-terra c review; assert_rc 0
+  grep "^codex" "$MOCK_STATE/calls.log" | tail -1 | grep -qF "$sol" || fail "会审模型的覆盖不应影响审查"
 }
 
 t_default_worktree_root_next_to_repo() {
@@ -892,6 +901,26 @@ t_real_sandbox_profile() {
   c __agy-profile "$T/r.sb" ""
   "$REAL_SANDBOX" -f "$T/r.sb" bash -c "echo x > '$X/wt/ro.txt'" 2>/dev/null
   assert_no_file "$X/wt/ro.txt"
+}
+
+t_doctor() {
+  setup
+  c doctor; assert_rc 0
+  assert_out "✓ git："; assert_out "Codex 写代码/审查：gpt-6.3-astra / max"; assert_out "agy 会审：gemini-4-neon-high"
+  assert_out "! Claude skill：未安装"; assert_out "自检通过"
+  COUNCIL_CODEX_CODE_MODEL=gpt-0-nope c doctor; assert_rc 1; assert_out "gpt-0-nope 不在 codex debug models 列表里"
+  COUNCIL_CODEX_DESIGN_EFFORT=ultra c doctor; assert_rc 1; assert_out "不支持推理强度 ultra"
+  COUNCIL_CODEX_CODE_MODEL= COUNCIL_CODEX_DESIGN_MODEL= c doctor; assert_rc 0; assert_out "沿用 ~/.codex 的默认模型"
+  MOCK_CODEX_LOGGED_OUT=1 c doctor; assert_rc 1; assert_out "codex login"
+  COUNCIL_AGY_CODE_MODEL=gemini-0 c doctor; assert_rc 1; assert_out "gemini-0 不在 agy models 列表里"
+  MOCK_AGY_MODELS_FAIL=1 c doctor; assert_rc 1; assert_out "交互式运行一次 agy"
+  # 只配了 codex 时，agy 的问题只提示、不算失败
+  COUNCIL_AGENTS=codex MOCK_AGY_MODELS_FAIL=1 c doctor; assert_rc 0; assert_out "! agy 登录"
+  MOCK_SANDBOX_FAIL=1 c doctor; assert_rc 1; assert_out "sandbox-exec 不可用"
+  mkdir -p "$HOME/.claude/skills"; ln -s "$(dirname "$COUNCIL")" "$HOME/.claude/skills/council"
+  c doctor; assert_rc 0; assert_out "✓ Claude skill："
+  # doctor 的只读子命令不算派活调用
+  assert_eq "$(codex_calls)" 0; assert_eq "$(agy_calls)" 0
 }
 
 # ---------------- 运行 ----------------

@@ -30,6 +30,8 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 
 前提：`codex` 已 `codex login`；`agy` 已交互式登录过一次；`git` ≥ 2.31；macOS 自带的 bash 3.2、perl 和 `sandbox-exec`。
 
+装好后在要用的仓库里运行 `bash <council 目录>/council.sh doctor` 自检：逐项核对 git、codex 和 agy 的命令与登录、默认模型是否在 `codex debug models` / `agy models` 列表里（Codex 还核对推理强度）、系统沙箱、两个 skill 链接和项目配置。`✗` 要先处理，`!` 只是提示；`COUNCIL_AGENTS` 里没有的模型出问题只记 `!`。
+
 ## agy 的三种模式
 
 | `COUNCIL_AGY_MODE` | 运行方式 | 额度 |
@@ -92,8 +94,8 @@ macOS 不允许嵌套沙箱：在外层沙箱里，任何再调用 `sandbox-exec
 | `COUNCIL_TIMEOUT` | 自动调用的超时（秒） | 会审、审查 900；派活、合并测试 1800 |
 | `COUNCIL_KILL_GRACE` | 超时后 TERM 到 KILL 的宽限（秒） | 5 |
 | `COUNCIL_CODEX_BIN` / `COUNCIL_AGY_BIN` / `COUNCIL_SANDBOX_BIN` | 命令路径 | 自动查找 |
-| `COUNCIL_CODEX_CODE_MODEL` / `_EFFORT` | Codex 写代码和审查的模型、推理强度 | `gpt-6.2-sol` / `max` |
-| `COUNCIL_CODEX_DESIGN_MODEL` / `_EFFORT` | Codex 方案设计和讨论的模型、推理强度 | `gpt-6.2-astra` / `max` |
+| `COUNCIL_CODEX_CODE_MODEL` / `_EFFORT` | Codex 写代码和审查的模型、推理强度 | `gpt-6.3-astra` / `max` |
+| `COUNCIL_CODEX_DESIGN_MODEL` / `_EFFORT` | Codex 方案设计和讨论的模型、推理强度 | `gpt-6.3-astra` / `max` |
 | `COUNCIL_AGY_CODE_MODEL` | agy 写代码和审查的模型 | `gemini-4-neon-high` |
 | `COUNCIL_AGY_DESIGN_MODEL` | agy 方案设计和讨论的模型 | `gemini-4-neon-high` |
 | `COUNCIL_AGY_SETTINGS` | 额外合并进 agy `--settings` 的 JSON（`permissions` 里的列表会追加） | 无 |
@@ -103,7 +105,7 @@ macOS 不允许嵌套沙箱：在外层沙箱里，任何再调用 `sandbox-exec
 | `COUNCIL_MAX_DIFF_BYTES` | 嵌进审查提示词的 diff 上限 | 200000 |
 | `COUNCIL_AGY_AUTH_PATTERN` | apikey 模式下判断日志里用了 API key 认证的 perl 正则 | `(?i)api[ _-]?key` |
 
-模型变量设为空字符串时不传该参数，沿用各 CLI 自己的默认。Codex 模型以 `-c model=… -c model_reasoning_effort=…` 传入，agy 以 `--model` 传入，都只影响当次调用。可用的模型名：`codex debug models`、`agy models`。
+默认值跟着各家最新模型走（2026-12-13：Codex 全部用 `gpt-6.3-astra` / `max`，agy 用 `gemini-4-neon-high`）。换默认模型时改 `council.sh` 开头的默认值，同步本表、`SKILL.md` 和 `tests/run.sh`，再跑测试和 `doctor`。模型变量设为空字符串时不传该参数，沿用各 CLI 自己的默认。Codex 模型以 `-c model=… -c model_reasoning_effort=…` 传入，agy 以 `--model` 传入，都只影响当次调用。可用的模型名：`codex debug models`、`agy models`。
 
 ## 命令
 
@@ -120,6 +122,7 @@ council.sh review   [--base 分支] [--uncommitted] [--focus 重点] [--out 目�
 council.sh design   <目录>                 方案会审（目录里要有 brief.md）
 council.sh design   [<目录>] --doc <文件>  评审现成文档：找问题、提修改建议
 council.sh critique <目录>                 挑战 synthesis.md
+council.sh doctor                          自检：命令、登录、默认模型、系统沙箱、skill 安装
 ```
 
 `<任务>` 可以写任务目录路径，也可以只写 id。退出码：0 成功；1 停在需要主线程处理的状态（越界、失败、超时、review-pending、测试失败等）；2 用法错误或被拒绝（格式错误、锁被占用、状态不允许、系统沙箱不可用等）。
