@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# 给 Orca 用的 agy 启动脚本：把 agy 放进 macOS 系统沙箱里启动。
+#
+# 用法：Orca → 设置 → 智能体 → Antigravity → 命令，填这个脚本的绝对路径。
+#       Orca 传入的参数（--mode、--model 等）原样转给 agy。
+#
+# 为什么需要：agy 自己的权限设置管不住它的写文件工具（全局 allowNonWorkspaceAccess
+# 打开时能写到磁盘任何位置），它的 --sandbox 只管 shell 命令。见 council 方案第 11.2 节。
+#
+# 沙箱规则和 council 自动派活时完全相同（council.sh __agy-profile 生成）：
+#   - 写入只放行当前所在的 git 工作区（git rev-parse --show-toplevel），以及 agy 自己的
+#     状态目录 ~/.gemini（不含 settings.json）、~/Library/Caches、系统临时目录等
+#   - 项目的 .council/config.sh 里 COUNCIL_AGY_WRITABLE 列出的目录也会放行
+# 拒绝启动的情况：不在 git 仓库里；工作区是 home 目录或根目录；系统沙箱不可用。
+#
+# 环境变量（一般不用设）：COUNCIL_AGY_BIN（agy 路径）、COUNCIL_SANDBOX_BIN（sandbox-exec 路径）
+
+set -euo pipefail
+
+die() { echo "agy-sandboxed: $*" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+COUNCIL="$here/../council.sh"
+[ -f "$COUNCIL" ] || die "找不到 council.sh（$COUNCIL）"
+
+AGY=${COUNCIL_AGY_BIN:-}
+if [ -z "$AGY" ]; then
+  AGY=$(command -v agy 2>/dev/null || true)
+  [ -n "$AGY" ] || AGY="$HOME/.local/bin/agy"
+fi
+[ -x "$AGY" ] || die "找不到 agy（$AGY），可以用 COUNCIL_AGY_BIN 指定"
+SBX=${COUNCIL_SANDBOX_BIN:-/usr/bin/sandbox-exec}
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) \
+  || die "当前目录不在 git 仓库里（$PWD），拒绝启动：沙箱只放行一个 git 工作区"
+top=$(cd "$top" && pwd -P)
+home=$(cd "$HOME" && pwd -P)
+if [ "$top" = "$home" ] || [ "$top" = / ]; then
+  die "工作区是 home 目录或根目录（$top），拒绝启动；请在 Orca 里按项目添加仓库"
+fi
+
+prof=$(mktemp "${TMPDIR:-/tmp}/agy-sandboxed.XXXXXX")
+if ! (cd "$top" && bash "$COUNCIL" __agy-profile "$prof" "$top") >/dev/null; then
+  rm -f "$prof"; die "生成沙箱配置失败"
+fi
+profile=$(cat "$prof")
+rm -f "$prof"
+
+if ! "$SBX" -p "$profile" /usr/bin/true >/dev/null 2>&1; then
+  die "系统沙箱 sandbox-exec 不可用，拒绝在没有沙箱的情况下启动 agy"
+fi
+
+export COUNCIL_AGY_SANDBOX=1 GIT_OPTIONAL_LOCKS=0
+exec "$SBX" -p "$profile" "$AGY" "$@"

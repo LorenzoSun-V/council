@@ -8,6 +8,7 @@ council/
 ├── SKILL.md              Claude 主线程的工作规则
 ├── templates/task.md     任务单模板
 ├── examples/config.sh    项目配置示例（初始化命令、要复制的文件、agy 额外可写目录）
+├── orca/agy-sandboxed    给 Orca 用的 agy 启动脚本（套 council 的系统沙箱）
 ├── tests/run.sh          测试（tests/mock/ 下是假的 codex、agy、sandbox-exec）
 └── README.md
 council-worker/
@@ -71,9 +72,44 @@ macOS 不允许嵌套沙箱：在外层沙箱里，任何再调用 `sandbox-exec
 
 另外 `xcodebuild` 默认写 `~/Library/Developer/Xcode/DerivedData`，不在放行范围内，用 `-derivedDataPath .build/DerivedData` 放进 worktree；需要写登录钥匙串的测试在沙箱里会失败，不建议放行钥匙串。
 
-做法：项目里放一个测试脚本，任务单的 `test` 写这个脚本；脚本在 `COUNCIL_AGY_SANDBOX=1` 时才关闭工具链自带的沙箱、跳过钥匙串测试，其余情况（你手动跑、council 复跑、合并前测试）照常全量运行。示例见 homedock 的 `Scripts/council-test.sh`。
+做法：项目里放一个测试脚本，任务单的 `test` 写这个脚本；脚本在 `COUNCIL_AGY_SANDBOX=1` 时才关闭工具链自带的沙箱、跳过钥匙串测试，其余情况（你手动跑、council 复跑、合并前测试）照常全量运行。Swift / Xcode 项目的示例：
+
+```bash
+#!/usr/bin/env bash
+# Scripts/council-test.sh：任务单里写 `test: Scripts/council-test.sh`
+set -euo pipefail
+cd "$(dirname "$0")/.."
+swift_args=(--package-path Packages/MyKit)
+xc_args=(-scheme MyApp -destination 'platform=macOS' -derivedDataPath .build/DerivedData CODE_SIGNING_ALLOWED=NO)
+if [ -n "${COUNCIL_AGY_SANDBOX:-}" ]; then      # 只在 agy 的系统沙箱里放宽工具链自带的沙箱
+  swift_args+=(--disable-sandbox --skip 'KeychainTests')
+  xc_args+=(-IDEPackageSupportDisableManifestSandbox=YES -IDEPackageSupportDisablePluginExecutionSandbox=YES
+            'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox')
+fi
+swift test "${swift_args[@]}"
+xcodebuild "${xc_args[@]}" build-for-testing -quiet
+```
 
 每次调用还用 `--settings` 传入（只影响当次进程）：`"enableTerminalSandbox": false`（内层沙箱在外层里起不来），以及 `permissions.allow`：写代码时是任务单的 `test` 命令和 `git status / diff / log / show`，审查和会审时只有这几个 git 命令。其他命令会被 agy 自动拒绝，输出里会提示。
+
+## 与 Orca 一起用（可选）
+
+[Orca](https://orca.dev) 提供多 agent 并排工作的界面。分工是：**council 负责派活和把关，Orca 负责看**。2026-12-17 在 Orca 里实测通过。
+
+**Orca 里的设置**
+
+1. **智能体 → Antigravity → 命令**：填 `council/orca/agy-sandboxed` 的绝对路径，参数照旧。这个脚本把 agy 放进和 council 相同的系统沙箱，写入只放行当前 git 工作区；不在 git 仓库里、工作区是整个 home 目录、或系统沙箱不可用时拒绝启动。终端和聊天两种打开方式都会经过它。
+2. **通用 → 工作区文件夹**：默认是 `~/orca/workspaces`；想放在别的磁盘（例如和项目同一块外置盘）就在这里改。
+3. **通用 → 来自其他工具的工作树 → 添加文件夹**：填 council 的 worktree 根目录（`<项目上一级目录>/council-worktrees`）并打开开关。council 建的 worktree 就会出现在 Orca 侧边栏里，可以看 diff、开终端；`council.sh clean` 之后 Orca 会自动同步。
+4. **权限**：用"替我批准"或手动，不要用默认的 Yolo。对 Codex，"替我批准"用的是 Codex 自己的 `workspace-write` 沙箱；对 Claude 只是自动审批，不是沙箱。
+5. **项目**：按项目添加仓库，不要把整个 home 目录加成项目。
+
+**不要在 Orca 里做的事**（会破坏 council 的记录）
+
+- 删除 council 建的 worktree（Orca 会连分支一起删）：清理只用 `council.sh clean`。
+- 在 council 的 worktree 里提交或推送：审查之后分支有新提交，council 会拒绝合并。
+- 打开"工作区与输入 → 自动清理"里的规则，尤其是"删除已合并的工作区"。
+- 安装 Orca 的"编排技能"：它会写入 `~/.claude`、`~/.codex`、`~/.gemini`，派活也绕过 council 的范围检查和合并保证。派活仍然在 Orca 里开一个 Claude 终端，用 council skill 完成。
 
 ## 项目配置（可选）
 

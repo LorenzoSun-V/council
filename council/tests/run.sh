@@ -734,6 +734,18 @@ t_default_worktree_root_next_to_repo() {
   assert_no_file "$HOME/council-worktrees"
 }
 
+
+# 真实沙箱测试用的临时目录：必须不在沙箱放行的目录里（系统临时目录、~/Library/Caches 等），
+# 否则"往外写应被拒绝"不成立。默认放在测试目录旁边；仓库本身就在放行目录里时改放到真实 HOME 下。
+sbx_tmpdir() {
+  local base; base=$(cd "$TESTS_DIR" && pwd -P)
+  case "$base" in
+    /private/tmp/*|/private/var/folders/*|/tmp/*|"$(cd "$REAL_HOME" && pwd -P)"/Library/*|"$(cd "$REAL_HOME" && pwd -P)"/.gemini/*)
+      base=$(cd "$REAL_HOME" && pwd -P) ;;
+  esac
+  local d; d=$(mktemp -d "$base/.council-sbx.XXXXXX") && (cd "$d" && pwd -P)
+}
+
 # ---------------- v3.2：agy auto 模式 ----------------
 
 t_agy_auto_task() {
@@ -878,7 +890,7 @@ t_real_sandbox_profile() {
   if [ -z "$REAL_SANDBOX" ]; then echo "    （本机没有 sandbox-exec，跳过）"; return 0; fi
   setup
   # 临时目录必须不在放行列表里（系统临时目录是放行的），所以建在测试目录旁边
-  local X; X=$(mktemp -d "$TESTS_DIR/.sbx.XXXXXX"); X=$(cd "$X" && pwd -P)
+  local X; X=$(sbx_tmpdir)
   trap "rm -rf '$X'" EXIT   # 现在就展开：退出时局部变量已经不在了
   mkdir -p "$X/wt" "$HOME/.gemini/antigravity-cli"
   echo '{}' > "$HOME/.gemini/antigravity-cli/settings.json"
@@ -921,6 +933,56 @@ t_doctor() {
   c doctor; assert_rc 0; assert_out "✓ Claude skill："
   # doctor 的只读子命令不算派活调用
   assert_eq "$(codex_calls)" 0; assert_eq "$(agy_calls)" 0
+}
+
+# ---------------- Orca 集成：agy 沙箱启动脚本 ----------------
+WRAPPER="$(cd "$TESTS_DIR/.." && pwd)/orca/agy-sandboxed"
+
+t_orca_agy_wrapper() {
+  setup
+  local repo_real; repo_real=$(cd "$REPO" && pwd -P)
+  # 在 git 工作区里：套上系统沙箱启动 agy，参数原样转交，写入只放行这个工作区
+  (cd "$REPO/web" && bash "$WRAPPER" --mode auto --model gemini-4-neon) > "$T/out" 2>&1; RC=$?
+  assert_rc 0
+  assert_eq "$(agy_calls)" 1
+  assert_contains "$MOCK_STATE/calls.log" '[--mode] [auto] [--model] [gemini-4-neon]'
+  assert_contains "$MOCK_STATE/sandbox-last.sb" "(subpath \"$repo_real\")"
+  assert_contains "$MOCK_STATE/sandbox-last.sb" '(deny file-write*)'
+  assert_contains "$MOCK_STATE/sandbox-last.sb" 'settings.json'
+  assert_contains "$MOCK_STATE/agy-env.txt" "COUNCIL_AGY_SANDBOX=1"
+  # 不在 git 仓库里 → 拒绝
+  mkdir -p "$T/plain"
+  (cd "$T/plain" && bash "$WRAPPER" -p hi) > "$T/out" 2>&1; RC=$?
+  assert_rc 2; assert_out "git"
+  # 工作区就是 home 目录 → 拒绝
+  git -C "$HOME" init -q -b main
+  (cd "$HOME" && bash "$WRAPPER" -p hi) > "$T/out" 2>&1; RC=$?
+  assert_rc 2; assert_out "home"
+  # 系统沙箱不可用 → 拒绝，不启动 agy
+  (cd "$REPO" && MOCK_SANDBOX_FAIL=1 bash "$WRAPPER" -p hi) > "$T/out" 2>&1; RC=$?
+  assert_rc 2; assert_out "sandbox-exec"
+  assert_eq "$(agy_calls)" 1 "被拒绝时不应启动 agy"
+  # 不留下临时配置文件
+  ls "${TMPDIR:-/tmp}"/agy-sandboxed.* >/dev/null 2>&1 && fail "不应留下临时配置文件"
+  true
+}
+
+# 用真实的 sandbox-exec 端到端验证：把 agy 换成 bash，往工作区外写应被拒
+t_orca_agy_wrapper_real_sandbox() {
+  if [ -z "$REAL_SANDBOX" ]; then echo "    （本机没有 sandbox-exec，跳过）"; return 0; fi
+  setup
+  local X; X=$(sbx_tmpdir)
+  trap "rm -rf '$X'" EXIT
+  mkdir -p "$X/proj" && git -C "$X/proj" init -q -b main
+  (cd "$X/proj" && COUNCIL_SANDBOX_BIN="$REAL_SANDBOX" COUNCIL_AGY_BIN=/bin/bash bash "$WRAPPER" -c "
+     echo in > '$X/proj/inside.txt'
+     echo out > '$X/outside.txt' 2>/dev/null
+     echo sib > '${X}/proj2.txt' 2>/dev/null
+     true") > "$T/out" 2>&1; RC=$?
+  assert_rc 0
+  assert_file "$X/proj/inside.txt"
+  assert_no_file "$X/outside.txt"
+  assert_no_file "$X/proj2.txt"
 }
 
 # ---------------- 运行 ----------------

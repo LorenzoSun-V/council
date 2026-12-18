@@ -4,8 +4,12 @@
 set -u
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 mkdir -p "$state"
-[ "$1" = -f ] || { echo "mock sandbox-exec: 需要 -f" >&2; exit 64; }
-prof=$2; shift 2
+case "$1" in
+  -f) prof=$2 ;;
+  -p) prof="$state/sandbox-inline.sb"; printf '%s' "$2" > "$prof" ;;
+  *) echo "mock sandbox-exec: 需要 -f 或 -p" >&2; exit 64 ;;
+esac
+shift 2
 { printf 'sandbox-exec'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/sandbox.log"
 if [ "${MOCK_SANDBOX_FAIL:-0}" = 1 ]; then
   echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2
