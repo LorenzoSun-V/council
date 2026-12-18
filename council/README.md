@@ -207,6 +207,8 @@ bash council/tests/run.sh
 
 全部在临时目录里运行（临时 HOME、临时仓库、模拟的 codex / agy / sandbox-exec），不会调用真实 CLI，也不会读写真实的 `~/.codex`、`~/.gemini`。`t_real_sandbox_profile` 用系统自带的 `sandbox-exec` 和 `bash` 验证生成的沙箱配置确实拦得住往外写（不调用 agy）。可以带过滤词只跑部分测试，如 `bash council/tests/run.sh agy merge`。
 
+测试默认在 UTF-8 语言环境下运行（`LC_ALL=en_US.UTF-8`），因为 Orca 和终端启动的进程通常是 UTF-8。这时 macOS 自带的 bash 3.2 会把紧跟中文的变量名读错，例如 `"（$PWD）"` 会报 `PWD…: unbound variable`。所以脚本里变量后面紧跟中文时一律写成 `${PWD}`，`t_vars_before_multibyte_braced` 会检查这一点。想按没有语言设置的环境再跑一遍：`COUNCIL_TEST_LOCALE=C bash council/tests/run.sh`。
+
 ## 真实验收（方案第 12 节）
 
 在外置盘上的演示仓库里，由 Claude Desktop 主线程按 SKILL.md 操作：

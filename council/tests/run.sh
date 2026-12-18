@@ -5,6 +5,10 @@
 # 不会调用真实的 codex / agy，也不会读写真实的 ~/.codex、~/.gemini。
 
 set -u
+# 默认在 UTF-8 下跑：Orca 和终端启动的进程通常是 UTF-8，macOS 自带的 bash 3.2 这时会把紧跟中文的
+# 变量名读错（变量后面紧跟中文时会把半个中文字符读进变量名，set -u 下报 unbound variable）。
+# 想按没有语言设置的环境再跑一遍：COUNCIL_TEST_LOCALE=C bash tests/run.sh
+export LC_ALL="${COUNCIL_TEST_LOCALE:-en_US.UTF-8}"
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
 COUNCIL="$(cd "$TESTS_DIR/.." && pwd)/council.sh"
 MOCKS="$TESTS_DIR/mock"
@@ -104,6 +108,15 @@ mk_task() {
 }
 
 # ---------------- 测试 ----------------
+
+# 静态检查：变量后面紧跟中文（或其他非 ASCII 字符）时必须写成 ${x}，见文件开头 LC_ALL 的说明。
+# 只靠运行测试查不全：出错分支里的提示语平时走不到。
+t_vars_before_multibyte_braced() {
+  T=$(mktemp -d "$ROOT_TMP/t.XXXXXX")
+  (cd "$TESTS_DIR/.." && perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_][A-Za-z0-9_]*[\x80-\xFF]/; close ARGV if eof' \
+    council.sh orca/agy-sandboxed tests/run.sh tests/mock/* examples/config.sh) > "$T/out"
+  [ ! -s "$T/out" ] || fail "这些变量后面紧跟非 ASCII 字符，要写成 \${变量}"
+}
 
 t_header_parse_strict() {
   setup
@@ -221,7 +234,7 @@ scope_case() { # <名字> <期望状态> <action> [期望出现在越界列表�
   export MOCK_CODEX_ACTION="$action"
   c task codex ".council/tasks/$name"
   local d; d=$(tdir "$name")
-  [ "$(st "$d" state)" = "$want" ] || fail "[$name] 状态期望 $want，实际 $(st "$d" state)"
+  [ "$(st "$d" state)" = "$want" ] || fail "[$name] 状态期望 ${want}，实际 $(st "$d" state)"
   local p
   for p in "$@"; do
     st "$d" out_of_scope | grep -qxF -- "$p" || fail "[$name] 越界列表缺少 [$p]，实际：$(st "$d" out_of_scope | tr '\n' '|')"
@@ -955,7 +968,7 @@ t_orca_agy_wrapper() {
   # 不在 git 仓库里 → 拒绝
   mkdir -p "$T/plain"
   (cd "$T/plain" && bash "$WRAPPER" -p hi) > "$T/out" 2>&1; RC=$?
-  assert_rc 2; assert_out "git"
+  assert_rc 2; assert_out "当前目录不在 git 仓库里（"; assert_not_out "unbound variable"
   # 工作区就是 home 目录 → 拒绝
   git -C "$HOME" init -q -b main
   (cd "$HOME" && bash "$WRAPPER" -p hi) > "$T/out" 2>&1; RC=$?
@@ -1101,7 +1114,7 @@ for t in $ALL; do
   fi
 done
 echo
-echo "通过 $pass，失败 $failn"
+echo "通过 ${pass}，失败 $failn"
 # 清理 worktree 残留的 sleep 等进程后删除临时目录
 if [ "$failn" = 0 ]; then rm -rf "$ROOT_TMP"; else echo "临时目录保留：$ROOT_TMP"; fi
 HOME=$REAL_HOME

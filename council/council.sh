@@ -154,7 +154,7 @@ acquire_lock() { # <目录>
   if ! mkdir "$d" 2>/dev/null; then
     pid=$(cat "$d/pid" 2>/dev/null || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      die "任务正被其他进程操作（pid $pid）；确认没有在运行后可删除 $d"
+      die "任务正被其他进程操作（pid ${pid}）；确认没有在运行后可删除 $d"
     fi
     if [ -z "$pid" ]; then
       age=$(perl -e 'print time - (stat shift)[9]' "$d" 2>/dev/null || echo 999)
@@ -262,7 +262,7 @@ for ($i = 1; $i < @l; $i++) {
   }
   if ($x =~ /^([A-Za-z_]+):(?:\s+(.*))?$/) {
     my ($k, $v) = ($1, strip(defined $2 ? $2 : ""));
-    die "未知字段：$k（只支持 id / agent / scope / contract / test）\n" unless $k =~ /^(id|agent|scope|contract|test)$/;
+    die "未知字段：${k}（只支持 id / agent / scope / contract / test）\n" unless $k =~ /^(id|agent|scope|contract|test)$/;
     die "字段重复：$k\n" if $seen{$k}++;
     if ($k eq "scope" || $k eq "contract") {
       die "$k 必须写成列表，每项一行（  - 路径）\n" if $v ne ""; $cur = $k;
@@ -283,7 +283,7 @@ valid_path() { # 范围项、契约项、复制文件：相对路径，不含 ..
 parse_task() { # <task.md> → 全局 T_*
   local f=$1 out k v
   [ -f "$f" ] || die "缺少任务单：$f"
-  out=$(perl -e "$PERL_PARSE" "$f" 2>&1) || die "任务单头部格式错误（$f）：$out"
+  out=$(perl -e "$PERL_PARSE" "$f" 2>&1) || die "任务单头部格式错误（${f}）：$out"
   ID="" T_AGENT="" T_TEST="" T_SCOPE=() T_CONTRACT=()
   while IFS=$'\t' read -r k v; do
     case "$k" in
@@ -299,7 +299,7 @@ EOF
   [ -n "$ID" ] || die "任务单缺少 id"
   case "$ID" in *[!A-Za-z0-9._-]*|.*) die "id 只能包含字母、数字、. _ -：$ID" ;; esac
   [ "$ID" = "$(basename "$(dirname "$f")")" ] || [ "$(basename "$f")" != task.md ] \
-    || die "任务单 id（$ID）和目录名（$(basename "$(dirname "$f")")）不一致"
+    || die "任务单 id（${ID}）和目录名（$(basename "$(dirname "$f")")）不一致"
   case "$T_AGENT" in codex|agy|claude) ;; *) die "agent 必须是 codex / agy / claude：${T_AGENT:-空}" ;; esac
   [ ${#T_SCOPE[@]} -gt 0 ] || die "任务单缺少 scope（至少一项）"
 }
@@ -330,9 +330,9 @@ setup_tree() { # <目录> <日志> → 复制文件、跑初始化；把此时�
     for f in "${COUNCIL_COPY_FILES[@]}"; do
       valid_path "$f" || { warn "跳过不合法的复制路径：$f"; continue; }
       if git -C "$dir" ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
-        warn "跳过复制 $f：它已被 git 跟踪，worktree 里已有提交的版本"; continue
+        warn "跳过复制 ${f}：它已被 git 跟踪，worktree 里已有提交的版本"; continue
       fi
-      [ -e "$ROOT/$f" ] || { warn "跳过复制 $f：主仓库里不存在"; continue; }
+      [ -e "$ROOT/$f" ] || { warn "跳过复制 ${f}：主仓库里不存在"; continue; }
       mkdir -p "$dir/$(dirname "$f")"
       cp -Rp "$ROOT/$f" "$dir/$f"
     done
@@ -369,7 +369,7 @@ prepare_worktree() { # 设置 WT、BR；新建时记录 base 和 target
     git -C "$ROOT" worktree add -q -b "$BR" "$WT" "$base" >> "$log" 2>&1 || die "git worktree add 失败，见 $log"
     sset "target=$target" "base=$base" "branch=$BR" "worktree=$WT" "created_at=$(now)"
   fi
-  setup_tree "$WT" "$log" || { sset state=failed "result=初始化命令失败"; echo "状态：failed（初始化命令失败，日志：$log）"; exit 1; }
+  setup_tree "$WT" "$log" || { sset state=failed "result=初始化命令失败"; echo "状态：failed（初始化命令失败，日志：${log}）"; exit 1; }
   # 初始化之后的脏文件（复制进来的配置、生成物）记为排除项：不参与范围检查，也不提交
   dirty_paths "$WT" > "$TASK_DIR/.excluded"
 }
@@ -386,7 +386,7 @@ next_round() {
       ROUND=$((round + 1)) ;;
     failed|timeout|no-changes|stale-report|out-of-scope|prepared|done|running)
       ROUND=$((round + 1)) ;;
-    merged|cleaned) die "任务已 $state，不能再派活" ;;
+    merged|cleaned) die "任务已 ${state}，不能再派活" ;;
     *) die "未知状态：$state" ;;
   esac
 }
@@ -394,7 +394,7 @@ next_round() {
 # 派活共用：快照、worktree、任务副本
 dispatch_common() { # <agent>
   local agent=$1 log
-  [ "$T_AGENT" = "$agent" ] || die "任务单里 agent 是 $T_AGENT，不是 $agent；先改 task.md"
+  [ "$T_AGENT" = "$agent" ] || die "任务单里 agent 是 ${T_AGENT}，不是 ${agent}；先改 task.md"
   next_round
   log="$TASK_DIR/.$agent-r$ROUND.log"
   : > "$log"
@@ -507,7 +507,7 @@ collect_and_commit() {
     : > "$tl"
     ( cd "$WT" && run_to "${COUNCIL_TIMEOUT:-1800}" /dev/null "$tl" - bash -c "$T_TEST" )
     trc=$?
-    if [ "$trc" = 0 ]; then tr="通过"; else tr="失败（退出码 $trc，日志 $tl）"; fi
+    if [ "$trc" = 0 ]; then tr="通过"; else tr="失败（退出码 ${trc}，日志 ${tl}）"; fi
     sset "test_result=$tr"
   fi
   print_summary finished
@@ -531,10 +531,10 @@ agy_guard() {
   for v in $(compgen -e); do
     case "$v" in
       GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_GENAI_USE_GCA|CODE_ASSIST_ENDPOINT|GOOGLE_VERTEX_BASE_URL)
-        AGY_GUARD_REASON="检测到会改道请求的变量 $v，拒绝运行"; return 1 ;;
+        AGY_GUARD_REASON="检测到会改道请求的变量 ${v}，拒绝运行"; return 1 ;;
       GEMINI_*|GOOGLE_*|ANTIGRAVITY_*|AGY_*|CLOUDCODE_*)
         case "$v" in *BASE_URL*|*ENDPOINT*|*API_BASE*|*_HOST|*_URL)
-          AGY_GUARD_REASON="检测到会改道请求的变量 $v，拒绝运行"; return 1 ;;
+          AGY_GUARD_REASON="检测到会改道请求的变量 ${v}，拒绝运行"; return 1 ;;
         esac ;;
     esac
   done
@@ -766,8 +766,8 @@ worker_available() { # <codex|agy|claude> → 0/1，原因放 WORKER_REASON
 build_task_prompt() { # <agent>
   local agent=$1 prev=$((ROUND - 1))
   cat <<EOF
-你是 council 派活的执行者（$agent）。任务 id：$ID，当前是第 $ROUND 轮。
-当前工作目录是这个任务专用的 git worktree（分支 $BR）。任务单副本在 .council-task/task.md，内容也附在下方。
+你是 council 派活的执行者（${agent}）。任务 id：${ID}，当前是第 $ROUND 轮。
+当前工作目录是这个任务专用的 git worktree（分支 ${BR}）。任务单副本在 .council-task/task.md，内容也附在下方。
 
 规则：
 1. 只修改任务单 scope 列出的路径；contract 列出的文件只读，不许改（即使它位于 scope 之内）。
@@ -807,9 +807,9 @@ cmd_task() {
     codex) [ -n "$CODEX_BIN" ] || die "找不到 codex 命令（可设 COUNCIL_CODEX_BIN）" ;;
     agy)
       [ "$AGY_MODE" != relay ] || die "接力模式下 agy 不能自动运行；请用 council.sh prepare agy <任务>"
-      agy_available || die "不能自动运行 agy：$AGY_REASON。可以用 council.sh prepare agy <任务> 接力，或改派给 codex" ;;
-    claude) claude_available || die "不能自动运行 claude：$CLAUDE_REASON。可以改派给 codex 或 agy" ;;
-    *) die "未知执行者：$agent（可选 codex / agy / claude）" ;;
+      agy_available || die "不能自动运行 agy：${AGY_REASON}。可以用 council.sh prepare agy <任务> 接力，或改派给 codex" ;;
+    claude) claude_available || die "不能自动运行 claude：${CLAUDE_REASON}。可以改派给 codex 或 agy" ;;
+    *) die "未知执行者：${agent}（可选 codex / agy / claude）" ;;
   esac
   load_task "$1"
   [ "$bg" = 1 ] && start_bg task "$agent" "$1"
@@ -819,7 +819,7 @@ cmd_task() {
   build_task_prompt "$agent" > "$pf"
   sset state=running "started_at=$(now)"
   ON_ABORT='sset state=failed "result=被中断"'
-  echo "已派给 $agent：任务 $ID 第 $ROUND 轮（超时 ${t}s，日志 $LOG）"
+  echo "已派给 ${agent}：任务 $ID 第 $ROUND 轮（超时 ${t}s，日志 ${LOG}）"
   rm -f "$TASK_DIR/$rep"
   if [ "$agent" = codex ]; then
     local net=""
@@ -849,10 +849,10 @@ cmd_task() {
     sset state=timeout "result=超时 ${t}s"; print_summary timeout "超时 ${t}s，进程组已结束；日志 $LOG"; return 1
   elif [ "$agent" != codex ] && [ "$rc" != 0 ]; then
     local why; why=$(agy_fail_reason "$rc")
-    sset state=failed "result=$why"; print_summary failed "$why；日志 $LOG"
+    sset state=failed "result=$why"; print_summary failed "${why}；日志 $LOG"
     grep -h 'auto-denied\|^\[council\]' "$LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'; return 1
   elif [ "$rc" != 0 ]; then
-    sset state=failed "result=退出码 $rc"; print_summary failed "退出码 $rc；日志 $LOG"
+    sset state=failed "result=退出码 $rc"; print_summary failed "退出码 ${rc}；日志 $LOG"
     tail -n 5 "$LOG" | sed 's/^/    /'; return 1
   fi
   if [ ! -s "$TASK_DIR/$rep" ]; then
@@ -907,7 +907,7 @@ cmd_finish() {
   case "$state" in
     prepared|stale-report|out-of-scope|no-changes|done) ;;
     "") die "任务还没派出" ;;
-    *) die "当前状态是 $state，不能 finish" ;;
+    *) die "当前状态是 ${state}，不能 finish" ;;
   esac
   [ -d "$WT" ] || die "worktree 不存在：$WT"
   if [ "$agent" = agy ] && [ ! -s "$TASK_DIR/agy-report-r$round.md" ]; then
@@ -918,7 +918,7 @@ cmd_finish() {
         sset state=stale-report "result=只找到旧报告：$others"
         print_summary stale-report "没有第 $round 轮的报告，只找到旧报告：$others"; return 1
       fi
-      print_summary "$state" "报告缺失（$rp），任务未完成"; return 1
+      print_summary "$state" "报告缺失（${rp}），任务未完成"; return 1
     fi
     local mt de
     mt=$(perl -e 'print +(stat shift)[9]' "$rp"); de=$(sget dispatched_epoch)
@@ -952,7 +952,7 @@ start_bg() { # <子命令...>：在后台重新运行同一个命令（不带 --
   nohup bash "$SELF" "$@" >> "$log" 2>&1 < /dev/null &
   pid=$!
   echo "$pid" > "$TASK_DIR/.bg.pid"
-  echo "已在后台运行：council.sh $*（pid $pid，输出写到 $log）"
+  echo "已在后台运行：council.sh $*（pid ${pid}，输出写到 ${log}）"
   echo "等结果：council.sh wait $ID"
   exit 0
 }
@@ -967,7 +967,7 @@ cmd_wait() {
   pid=$(cat "$TASK_DIR/.bg.pid" 2>/dev/null || true)
   if [ -n "$pid" ]; then
     while kill -0 "$pid" 2>/dev/null; do
-      [ $(( $(date +%s) - start )) -ge $((limit + 300)) ] && die "等了 $((limit + 300))s 还没结束（pid $pid），稍后再运行 council.sh wait $ID"
+      [ $(( $(date +%s) - start )) -ge $((limit + 300)) ] && die "等了 $((limit + 300))s 还没结束（pid ${pid}），稍后再运行 council.sh wait $ID"
       sleep 3
     done
     rm -f "$TASK_DIR/.bg.pid"
@@ -1098,7 +1098,7 @@ cmd_review_task() {
     echo "状态：review-pending（跳过执行者 $agent${MAIN:+ 和主线程 $MAIN} 后没有可自动调用的审查者；这不算审查通过）"
     echo "审查提示：$p"
     if [ "$AGY_MODE" = relay ] && [ "$agent" != agy ]; then
-      echo "交给 agy：在该任务的 worktree（$WT）里对 Antigravity 说：审查任务 $ID"
+      echo "交给 agy：在该任务的 worktree（${WT}）里对 Antigravity 说：审查任务 $ID"
       echo "agy 写完后再运行 council.sh review --task $ID 收回；或由主线程自己审，合并时加 --self-reviewed"
     else
       echo "由主线程自己审，合并时加 --self-reviewed；另一个模型恢复可用后也可以重新运行 review --task"
@@ -1108,7 +1108,7 @@ cmd_review_task() {
 
   local pf="$TASK_DIR/.review-prompt-r$ROUND.md" t=${COUNCIL_TIMEOUT:-900}
   build_task_review_prompt "$base" "$head" auto > "$pf"
-  echo "审查任务 $ID 第 $ROUND 轮：$auto（超时 ${t}s）"
+  echo "审查任务 $ID 第 $ROUND 轮：${auto}（超时 ${t}s）"
   for a in $auto; do
     local out="$TASK_DIR/review-r$ROUND-$a.md" log="$TASK_DIR/.review-r$ROUND-$a.log"
     rm -f "$out"
@@ -1130,10 +1130,10 @@ cmd_review_task() {
     local out="$TASK_DIR/review-r$ROUND-$a.md" log="$TASK_DIR/.review-r$ROUND-$a.log" s
     s=$(cat "$log.status" 2>/dev/null || echo "?")
     if [ "$s" = 0 ] && [ -s "$out" ]; then okr="$okr $a"; echo "  ✓ $a → $out"
-    else echo "  ✗ $a 失败（退出码 $s），日志：$log"; tail -n 3 "$log" 2>/dev/null | sed 's/^/      /'; fi
+    else echo "  ✗ $a 失败（退出码 ${s}），日志：$log"; tail -n 3 "$log" 2>/dev/null | sed 's/^/      /'; fi
   done
   if [ -z "$okr" ]; then
-    echo "状态：$state（审查全部失败，状态不变）"; return 1
+    echo "状态：${state}（审查全部失败，状态不变）"; return 1
   fi
   sset state=reviewed "reviewed_head=$head" "review=${okr# }" "reviewed_at=$(now)"
   echo "状态：reviewed（审查者：${okr# }；结论需主线程逐条核实）"
@@ -1167,7 +1167,7 @@ cmd_merge() {
       [ "$tip" = "$(sget reviewed_head)" ] || die "审查之后任务分支有新提交（审查时 $(sget reviewed_head | cut -c1-12)，现在 ${tip:0:12}）；请重新审查"
       review=$(sget review) ;;
     finished|review-pending)
-      [ "$self" = 1 ] || die "任务状态是 $state，没有通过审查；先 review --task，或由主线程审查后加 --self-reviewed"
+      [ "$self" = 1 ] || die "任务状态是 ${state}，没有通过审查；先 review --task，或由主线程审查后加 --self-reviewed"
       review="主线程自审"; sset "reviewed_head=$tip" ;;
     *) die "当前状态是 ${state:-未派出}，不能合并" ;;
   esac
@@ -1183,9 +1183,9 @@ cmd_merge() {
   rmdir "$tmp"
   TMP_WTS="$TMP_WTS $tmp"
   git -C "$ROOT" worktree add -q --detach "$tmp" "$old" >> "$log" 2>&1 || die "建临时 worktree 失败，见 $log"
-  echo "合并任务 $ID：在 $target 最新提交 ${old:0:12} 上应用 $BR（${tip:0:12}）"
+  echo "合并任务 ${ID}：在 $target 最新提交 ${old:0:12} 上应用 ${BR}（${tip:0:12}）"
   if ! git -C "$tmp" merge --squash "$tip" >> "$log" 2>&1; then
-    echo "状态：$state（与 $target 冲突，未合并；请主线程解决冲突，见 $log）"
+    echo "状态：${state}（与 $target 冲突，未合并；请主线程解决冲突，见 ${log}）"
     git -C "$tmp" diff --name-only --diff-filter=U | sed 's/^/  冲突：/'
     return 1
   fi
@@ -1193,13 +1193,13 @@ cmd_merge() {
     die "任务分支相对 $target 没有可合并的改动"
   fi
   if [ "$skip" = 0 ]; then
-    setup_tree "$tmp" "$log" || { echo "状态：$state（临时 worktree 初始化失败，未合并；见 $log）"; return 1; }
+    setup_tree "$tmp" "$log" || { echo "状态：${state}（临时 worktree 初始化失败，未合并；见 ${log}）"; return 1; }
     echo "运行测试：$T_TEST"
     local rc
     ( cd "$tmp" && run_to "${COUNCIL_TIMEOUT:-1800}" /dev/null "$log" - bash -c "$T_TEST" )
     rc=$?
     if [ "$rc" != 0 ]; then
-      echo "状态：$state（测试失败，退出码 $rc；$target 未更新；日志 $log）"
+      echo "状态：${state}（测试失败，退出码 ${rc}；$target 未更新；日志 ${log}）"
       tail -n 10 "$log" | sed 's/^/    /'
       return 1
     fi
@@ -1211,7 +1211,7 @@ cmd_merge() {
 执行者：$(sget agent)，共 $(sget round) 轮
 任务分支：$BR @ $tip
 审查：$review" >> "$log" 2>&1; then
-    echo "状态：$state（提交失败，可能是钩子拒绝；$target 未更新；见 $log）"; tail -n 10 "$log" | sed 's/^/    /'; return 1
+    echo "状态：${state}（提交失败，可能是钩子拒绝；$target 未更新；见 ${log}）"; tail -n 10 "$log" | sed 's/^/    /'; return 1
   fi
   local new; new=$(git -C "$tmp" rev-parse HEAD)
   # 更新目标分支：若它被某个工作区检出，用 ff-only 同步该工作区；否则带旧值校验地更新引用
@@ -1219,14 +1219,14 @@ cmd_merge() {
   co=$(git -C "$ROOT" worktree list --porcelain | awk -v b="branch refs/heads/$target" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')
   if [ -n "$co" ]; then
     git -C "$co" merge --ff-only -q "$new" >> "$log" 2>&1 \
-      || { echo "状态：$state（无法快进 $co 里的 $target：分支已前进或工作区有冲突的未提交改动；未合并，见 $log）"; return 1; }
+      || { echo "状态：${state}（无法快进 $co 里的 ${target}：分支已前进或工作区有冲突的未提交改动；未合并，见 ${log}）"; return 1; }
   else
     git -C "$ROOT" update-ref "refs/heads/$target" "$new" "$old" \
-      || { echo "状态：$state（$target 在合并期间被更新，未合并，请重试）"; return 1; }
+      || { echo "状态：${state}（$target 在合并期间被更新，未合并，请重试）"; return 1; }
   fi
   sset state=merged "squash=$new" "head=$tip" "merged_into=$target" "target=$target" "merged_at=$(now)" "review=$review"
   echo "状态：merged"
-  echo "$target → ${new:0:12}（squash 自 $BR @ ${tip:0:12}，审查：$review）"
+  echo "$target → ${new:0:12}（squash 自 $BR @ ${tip:0:12}，审查：${review}）"
 }
 
 # ======================================================================
@@ -1266,7 +1266,7 @@ cmd_clean() {
   git -C "$ROOT" worktree prune
   [ -n "$tip" ] && git -C "$ROOT" branch -q -D "$BR"
   sset state=cleaned "cleaned_at=$(now)"
-  echo "状态：cleaned（已删除 worktree 和分支 $BR；任务目录保留在 $TASK_DIR）"
+  echo "状态：cleaned（已删除 worktree 和分支 ${BR}；任务目录保留在 ${TASK_DIR}）"
 }
 
 # ======================================================================
@@ -1389,7 +1389,7 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
   [ "$IN_GIT" = 1 ] || skipgit="--skip-git-repo-check"
   for a in $AGENTS; do
     local out="$DIR/$a$SUFFIX.md" log="$DIR/.$a$SUFFIX.log"
-    if [ -n "$MAIN" ] && [ "$a" = "$MAIN" ]; then echo "跳过 $a：它是主线程，自己写意见"; continue; fi
+    if [ -n "$MAIN" ] && [ "$a" = "$MAIN" ]; then echo "跳过 ${a}：它是主线程，自己写意见"; continue; fi
     case "$a" in
       codex)
         [ -n "$CODEX_BIN" ] || { echo "跳过 codex：找不到命令"; continue; }
@@ -1427,7 +1427,7 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
         local cuse=design; [ "$MODE" = review ] && cuse=review
         ( run_claude "$cuse" "$t" "$ROOT" "$prompt" "$out" "$log" ""; echo $? > "$log.status" ) &
         launched="$launched claude"; echo "已启动 claude（只读）" ;;
-      *) echo "跳过 $a：不支持（可选 codex / agy / claude）" ;;
+      *) echo "跳过 ${a}：不支持（可选 codex / agy / claude）" ;;
     esac
   done
   if [ -z "$launched" ]; then
@@ -1444,8 +1444,8 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
     if [ "$s" = 0 ] && [ -s "$out" ]; then echo "  ✓ $a → $out"; ok=$((ok + 1))
     else
       [ "$s" = 124 ] && s="124，超时"
-      case "$s" in 86|87|88) [ "$a" = agy ] && s="$s，$(agy_fail_reason "$s")" ;; esac
-      echo "  ✗ $a 失败（退出码 $s），日志：$log"
+      case "$s" in 86|87|88) [ "$a" = agy ] && s="${s}，$(agy_fail_reason "$s")" ;; esac
+      echo "  ✗ $a 失败（退出码 ${s}），日志：$log"
       tail -n 5 "$log" 2>/dev/null | sed 's/^/      /'
     fi
   done
@@ -1505,9 +1505,9 @@ cmd_design_like() {
   readonly_run "$prompt" || rc=$?
   if [ "$AGY_MODE" = relay ] && case " $AGENTS " in *" agy "*) true ;; *) false ;; esac; then
     if [ "$MODE" = design ]; then
-      echo "agy 想参与会审：在 Antigravity 里打开本仓库，说“参与会审 $DIR”（提示文件 $DIR/agy-prompt.md）"
+      echo "agy 想参与会审：在 Antigravity 里打开本仓库，说“参与会审 ${DIR}”（提示文件 $DIR/agy-prompt.md）"
     else
-      echo "agy 想参与第二轮：在 Antigravity 里说“参与会审第二轮 $DIR”（提示文件 $DIR/agy-critique-prompt.md）"
+      echo "agy 想参与第二轮：在 Antigravity 里说“参与会审第二轮 ${DIR}”（提示文件 $DIR/agy-critique-prompt.md）"
     fi
   fi
   return $rc
@@ -1574,7 +1574,7 @@ cmd_doctor() {
   gv=$(git --version 2>/dev/null | sed -n 's/^git version \([0-9]*\.[0-9]*\).*/\1/p')
   if [ -z "$gv" ]; then doc_line bad git "找不到 git"
   elif [ "$(printf '%s\n2.31\n' "$gv" | sort -t. -k1,1n -k2,2n | head -1)" = 2.31 ]; then doc_line ok git "$gv"
-  else doc_line bad git "$gv，需要 2.31 以上"; fi
+  else doc_line bad git "${gv}，需要 2.31 以上"; fi
   # Codex：命令、登录、默认模型和推理强度在 codex debug models 里
   if [ -z "$CODEX_BIN" ]; then doc_line "$(doc_sev codex)" codex "找不到 codex 命令（可设 COUNCIL_CODEX_BIN）"
   else
@@ -1626,7 +1626,7 @@ cmd_doctor() {
   doc_link "Claude skill" "$HOME/.claude/skills/council" "$here"
   doc_link "agy skill" "$HOME/.gemini/config/skills/council-worker" "$here/../council-worker"
   if [ "$IN_GIT" = 1 ]; then
-    doc_line ok "仓库" "$ROOT（worktree 放在 $WT_ROOT）"
+    doc_line ok "仓库" "${ROOT}（worktree 放在 ${WT_ROOT}）"
     [ -f "$COUNCIL_DIR/config.sh" ] && doc_line ok "项目配置" "$COUNCIL_DIR/config.sh" || doc_line ok "项目配置" "没有 .council/config.sh（可选）"
   else doc_line warn "仓库" "不在 git 仓库里：只能用 design --doc"; fi
   rm -rf "$tmp"

@@ -21,22 +21,22 @@ die() { echo "agy-sandboxed: $*" >&2; exit 2; }
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 COUNCIL="$here/../council.sh"
-[ -f "$COUNCIL" ] || die "找不到 council.sh（$COUNCIL）"
+[ -f "$COUNCIL" ] || die "找不到 council.sh（${COUNCIL}）"
 
 AGY=${COUNCIL_AGY_BIN:-}
 if [ -z "$AGY" ]; then
   AGY=$(command -v agy 2>/dev/null || true)
   [ -n "$AGY" ] || AGY="$HOME/.local/bin/agy"
 fi
-[ -x "$AGY" ] || die "找不到 agy（$AGY），可以用 COUNCIL_AGY_BIN 指定"
+[ -x "$AGY" ] || die "找不到 agy（${AGY}），可以用 COUNCIL_AGY_BIN 指定"
 SBX=${COUNCIL_SANDBOX_BIN:-/usr/bin/sandbox-exec}
 
 top=$(git rev-parse --show-toplevel 2>/dev/null) \
-  || die "当前目录不在 git 仓库里（$PWD），拒绝启动：沙箱只放行一个 git 工作区"
+  || die "当前目录不在 git 仓库里（${PWD}），拒绝启动：沙箱只放行一个 git 工作区"
 top=$(cd "$top" && pwd -P)
 home=$(cd "$HOME" && pwd -P)
 if [ "$top" = "$home" ] || [ "$top" = / ]; then
-  die "工作区是 home 目录或根目录（$top），拒绝启动；请在 Orca 里按项目添加仓库"
+  die "工作区是 home 目录或根目录（${top}），拒绝启动；请在 Orca 里按项目添加仓库"
 fi
 
 prof=$(mktemp "${TMPDIR:-/tmp}/agy-sandboxed.XXXXXX")
