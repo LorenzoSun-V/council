@@ -33,6 +33,19 @@ mkdir -p ~/.gemini/config/skills && ln -sfn "$PWD/council-worker" ~/.gemini/conf
 
 装好后在要用的仓库里运行 `bash <council 目录>/council.sh doctor` 自检：逐项核对 git、codex 和 agy 的命令与登录、默认模型是否在 `codex debug models` / `agy models` 列表里（Codex 还核对推理强度）、系统沙箱、两个 skill 链接和项目配置。`✗` 要先处理，`!` 只是提示；`COUNCIL_AGENTS` 里没有的模型出问题只记 `!`。
 
+## 主线程和执行者都可以换模型
+
+| 角色 | 可以是 | 怎么用 |
+|---|---|---|
+| 主线程（定契约、派活、审查、合并） | Claude Code、Codex、agy | 加载 council skill（`~/.claude/skills/council`、`~/.codex/skills/council`、`~/.gemini/config/skills/council`），每条命令带 `COUNCIL_MAIN=<自己>` |
+| 执行者 | `codex`、`claude`、`agy` | 任务单 `agent:` 写哪个，就 `council.sh task <它> <任务>` |
+| 审查者 / 会审参与者 | `COUNCIL_AGENTS` 里的模型 | 自动跳过执行者和主线程本人 |
+
+- **主线程不能在 `sandbox-exec` 里运行**：它要在项目上一级目录建 worktree、启动其他模型，而执行者各自要套沙箱，macOS 不允许嵌套。Claude Code 本地会话即可；Codex 当主线程时，运行 `council.sh` 要申请在它自己的沙箱外执行；agy 当主线程时在主仓库里直接运行 `agy`（不经过 Orca 里套了沙箱的启动命令）。
+- **没有后台任务机制的主线程**（如 agy、Codex）：`task … --bg` / `review --task … --bg` 立即返回，再用 `council.sh wait <任务>` 等结果。
+- **Claude 当执行者**：`claude -p --permission-mode dontAsk`，只放行 Read / Glob / Grep、写代码时的 Edit / Write 和任务单的 `test` 命令、只读 git 命令；`--settings` 关掉 Claude Code 自己的沙箱（外层已有）、打开 `permissions.blockWritesOutsideWorkingDirectories`；去掉 `ANTHROPIC_API_KEY`，用你的订阅登录。依据 Claude Code 官方说明（2026-12-17 读取）：用自己的订阅登录未修改的 Claude Code 无头运行是允许的，和交互使用共用额度。
+- 2026-12-17 实测：agy 当主线程，把活派给 Claude，Codex 自动审查，agy 判断无需返工后合并、清理，全程通过。
+
 ## agy 的三种模式
 
 | `COUNCIL_AGY_MODE` | 运行方式 | 额度 |
@@ -55,6 +68,7 @@ council 因此：
 
 实测发现，agy 自己的权限设置限制不住它的写文件工具（全局设置 `allowNonWorkspaceAccess` 打开时能写到磁盘任何位置，`--settings` 覆盖不了），它的 `--sandbox` 起不来时还会自行改为不用沙箱重试。所以 council 用 macOS 的 `sandbox-exec` 把整个 agy 进程包起来：
 
+- 同一套配置也用于 Claude 执行者（多放行 `~/.claude` 和 `~/.claude.json`，单独禁止写 `~/.claude/settings*.json`）。
 - 默认禁止一切写入，只放行：写代码时这个任务的 worktree（以及它所在外置卷根目录的 `.TemporaryItems`，原子写入要用）；agy 自己的状态目录 `~/.gemini`；`~/Library/Caches`、`~/Library/Application Support`；系统临时目录；`/dev`；以及 `COUNCIL_AGY_WRITABLE` 里的目录。
 - 审查和会审时连 worktree 也不放行。
 - 单独禁止写 `~/.gemini/antigravity-cli/settings.json`；禁止读写 `~/.ssh`、`~/.aws`、`~/.gnupg`。
@@ -125,7 +139,8 @@ xcodebuild "${xc_args[@]}" build-for-testing -quiet
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
-| `COUNCIL_AGENTS` | 会审和审查自动调用的模型 | `codex agy` |
+| `COUNCIL_AGENTS` | 会审和审查自动调用的模型（自动跳过执行者和主线程） | `codex agy claude` |
+| `COUNCIL_MAIN` | 主线程是谁（`claude` / `codex` / `agy`） | 空 |
 | `COUNCIL_AGY_MODE` | `auto` / `relay` / `apikey` | `auto` |
 | `COUNCIL_TIMEOUT` | 自动调用的超时（秒） | 会审、审查 900；派活、合并测试 1800 |
 | `COUNCIL_KILL_GRACE` | 超时后 TERM 到 KILL 的宽限（秒） | 5 |
@@ -133,6 +148,9 @@ xcodebuild "${xc_args[@]}" build-for-testing -quiet
 | `COUNCIL_CODEX_CODE_MODEL` / `_EFFORT` | Codex 写代码和审查的模型、推理强度 | `gpt-6.3-astra` / `max` |
 | `COUNCIL_CODEX_DESIGN_MODEL` / `_EFFORT` | Codex 方案设计和讨论的模型、推理强度 | `gpt-6.3-astra` / `max` |
 | `COUNCIL_AGY_CODE_MODEL` | agy 写代码和审查的模型 | `gemini-4-neon-high` |
+| `COUNCIL_CLAUDE_CODE_MODEL` / `COUNCIL_CLAUDE_DESIGN_MODEL` | Claude 写代码和审查 / 会审的模型 | `claude-opus-5-5` |
+| `COUNCIL_CLAUDE_EFFORT` | Claude 的推理强度（`--effort`） | `high` |
+| `COUNCIL_CLAUDE_SETTINGS` / `COUNCIL_CLAUDE_ARGS` / `COUNCIL_CLAUDE_BIN` | 额外合并进 Claude `--settings` 的 JSON / 额外参数 / 命令路径 | 无 / 无 / 自动查找 |
 | `COUNCIL_AGY_DESIGN_MODEL` | agy 方案设计和讨论的模型 | `gemini-4-neon-high` |
 | `COUNCIL_AGY_SETTINGS` | 额外合并进 agy `--settings` 的 JSON（`permissions` 里的列表会追加） | 无 |
 | `COUNCIL_CODEX_ARGS` / `COUNCIL_AGY_ARGS` | 额外参数 | 无 |
@@ -146,12 +164,12 @@ xcodebuild "${xc_args[@]}" build-for-testing -quiet
 ## 命令
 
 ```text
-council.sh task     codex <任务>           Codex 全自动派活（新任务或返工）
-council.sh task     agy   <任务>           agy 全自动派活（auto / apikey 模式）
+council.sh task     codex|claude|agy <任务> [--bg]   全自动派活（新任务或返工）；--bg 立即返回
+council.sh wait     <任务>                 等后台的 task / review 结束，打印结果
 council.sh prepare  agy   <任务>           接力：准备 worktree 和任务副本，打印接任务的话
 council.sh finish   <任务>                 收尾：收报告、范围检查、提交（接力，或越界处理后）
 council.sh tasks                           列出所有任务及状态
-council.sh review   --task <任务>          合并前审查任务分支（由执行者之外的模型审）
+council.sh review   --task <任务> [--bg]   合并前审查任务分支（跳过执行者和主线程）
 council.sh merge    <任务> [--into 分支] [--self-reviewed] [--skip-test]
 council.sh clean    <任务> [--force]
 council.sh review   [--base 分支] [--uncommitted] [--focus 重点] [--out 目录]

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# council.sh：Claude 主线程派活给 Codex / Antigravity(agy)，或请它们只读会审、审查。
+# council.sh：主线程（Claude / Codex / agy 任一个）派活给另一个模型，或请它们只读会审、审查。
 # 所有确定性操作（worktree、加锁、超时、范围检查、提交、合并、清理）都在这里完成。
 #
 # 派活与收尾：
-#   council.sh task     codex <任务>             Codex 全自动派活（新任务或返工）
-#   council.sh task     agy   <任务>             agy 全自动派活（COUNCIL_AGY_MODE=auto 或 apikey）
+#   council.sh task     codex|agy|claude <任务> [--bg]  全自动派活（新任务或返工）；--bg 派出后立即返回
+#   council.sh wait     <任务>                   等后台的 task / review 结束，打印结果
 #   council.sh prepare  agy   <任务>             接力（可选）：准备 worktree 和任务副本，打印接任务的话
 #   council.sh finish   <任务>                   收尾：收报告、范围检查、提交
 #   council.sh tasks                             列出所有任务及状态
-#   council.sh review   --task <任务>            合并前审查任务分支（跳过执行者本人）
+#   council.sh review   --task <任务> [--bg]     合并前审查任务分支（跳过执行者和主线程 COUNCIL_MAIN）
 #   council.sh merge    <任务> [--into 分支] [--self-reviewed] [--skip-test]
 #                                                在最新目标分支上测试通过后 squash 合并
 #   council.sh clean    <任务> [--force]         删除 worktree 和分支（默认要求已合并）
@@ -26,7 +26,9 @@
 set -uo pipefail
 
 SELF=$0
-AGENTS=${COUNCIL_AGENTS:-codex agy}
+AGENTS=${COUNCIL_AGENTS:-codex agy claude}
+# 主线程是谁（claude / codex / agy）：自动审查和会审会跳过它，它自己审
+MAIN=${COUNCIL_MAIN:-}
 AGY_MODE=${COUNCIL_AGY_MODE:-auto}
 KILL_GRACE=${COUNCIL_KILL_GRACE:-5}
 MAX_DIFF=${COUNCIL_MAX_DIFF_BYTES:-200000}
@@ -50,11 +52,17 @@ AGY_SETTINGS=${COUNCIL_AGY_SETTINGS:-}
 AGY_CODE_MODEL=${COUNCIL_AGY_CODE_MODEL-gemini-4-neon-high}
 AGY_DESIGN_MODEL=${COUNCIL_AGY_DESIGN_MODEL-gemini-4-neon-high}
 AGY_AUTH_PATTERN=${COUNCIL_AGY_AUTH_PATTERN:-'(?i)api[ _-]?key'}
+# Claude Code 当执行者 / 审查者（claude -p，用你自己的订阅登录）；模型设为空字符串表示沿用 Claude Code 的默认
+CLAUDE_CODE_MODEL=${COUNCIL_CLAUDE_CODE_MODEL-claude-opus-5-5}
+CLAUDE_DESIGN_MODEL=${COUNCIL_CLAUDE_DESIGN_MODEL-claude-opus-5-5}
+CLAUDE_EFFORT=${COUNCIL_CLAUDE_EFFORT-high}
+CLAUDE_ARGS=${COUNCIL_CLAUDE_ARGS:-}
+CLAUDE_SETTINGS=${COUNCIL_CLAUDE_SETTINGS:-}
 
 die() { echo "council: $*" >&2; exit 2; }
 warn() { echo "council: $*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
-usage() { sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,26p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
 now() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
 find_bin() { # <覆盖变量值> <命令名> <备选路径...>
@@ -67,6 +75,7 @@ find_bin() { # <覆盖变量值> <命令名> <备选路径...>
 CODEX_BIN=$(find_bin "${COUNCIL_CODEX_BIN:-}" codex "$HOME/miniconda3/bin/codex" /opt/homebrew/bin/codex /usr/local/bin/codex)
 AGY_BIN=$(find_bin "${COUNCIL_AGY_BIN:-}" agy "$HOME/.local/bin/agy")
 SANDBOX_BIN=$(find_bin "${COUNCIL_SANDBOX_BIN:-}" sandbox-exec /usr/bin/sandbox-exec)
+CLAUDE_BIN=$(find_bin "${COUNCIL_CLAUDE_BIN:-}" claude "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude)
 
 # ======================================================================
 # 超时：perl 实现，子进程放进独立进程组；超时先 TERM 整组，宽限后 KILL；超时退出码 124
@@ -545,8 +554,8 @@ agy_auth_ok() { # <日志...>：日志里必须能看出使用了 API 认证
 # ======================================================================
 sbq() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
 realdir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
-agy_profile() { # <输出文件> <可写目录（空 = 只读）>
-  local out=$1 w=$2 h p
+agy_profile() { # <输出文件> <可写目录（空 = 只读）> [给谁：agy（默认）| claude]
+  local out=$1 w=$2 who=${3:-agy} h p
   h=$(realdir "$HOME")
   {
     echo '(version 1)'
@@ -562,6 +571,11 @@ agy_profile() { # <输出文件> <可写目录（空 = 只读）>
     for p in "$h/.gemini" "$h/Library/Caches" "$h/Library/Application Support" /private/var/folders /private/tmp; do
       echo "  (subpath $(sbq "$p"))"
     done
+    # Claude Code 要写会话记录和 ~/.claude.json（含原子写入的临时文件）
+    if [ "$who" = claude ]; then
+      echo "  (subpath $(sbq "$h/.claude"))"
+      echo "  (regex #\"^$(printf '%s' "$h" | sed 's/[.[\*^$()+?{|]/\\&/g')/\\.claude\\.json\")"
+    fi
     if [ ${#COUNCIL_AGY_WRITABLE[@]} -gt 0 ]; then
       for p in "${COUNCIL_AGY_WRITABLE[@]}"; do
         case "$p" in "~/"*) p="$h/${p#\~/}" ;; esac
@@ -569,7 +583,7 @@ agy_profile() { # <输出文件> <可写目录（空 = 只读）>
       done
     fi
     echo '  (regex #"^/dev/"))'
-    echo "(deny file-write* (literal $(sbq "$h/.gemini/antigravity-cli/settings.json")))"
+    echo "(deny file-write* (literal $(sbq "$h/.gemini/antigravity-cli/settings.json")) (literal $(sbq "$h/.claude/settings.json")) (literal $(sbq "$h/.claude/settings.local.json")))"
     echo "(deny file-read* file-write* (subpath $(sbq "$h/.ssh")) (subpath $(sbq "$h/.aws")) (subpath $(sbq "$h/.gnupg")))"
   } > "$out"
 }
@@ -646,7 +660,7 @@ run_agy() {
   fi
   rm -f "$out"
   # shellcheck disable=SC2086
-  ( cd "$dir" && export GIT_OPTIONAL_LOCKS=0 COUNCIL_AGY_SANDBOX=1 && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $AGY_ARGS )
+  ( cd "$dir" && export GIT_OPTIONAL_LOCKS=0 COUNCIL_SANDBOX=1 COUNCIL_AGY_SANDBOX=1 && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $AGY_ARGS )
   rc=$?
   if [ -n "$clilog" ]; then
     if [ "$rc" = 0 ] && ! agy_auth_ok "$log" "$clilog"; then
@@ -662,8 +676,87 @@ agy_fail_reason() { # <退出码> <日志> → 一句话
   case "$1" in
     86) echo "日志里看不出使用了 API key 认证" ;;
     87) echo "系统沙箱 sandbox-exec 不可用" ;;
-    88) echo "agy 没有给出有效结果（status 不是 SUCCESS 或回复为空）" ;;
+    88) echo "没有给出有效结果（出错或回复为空）" ;;
     *) echo "退出码 $1" ;;
+  esac
+}
+
+# ======================================================================
+# Claude Code 自动调用（claude -p，用你自己的订阅登录）：外层系统沙箱 + 当次 --settings
+# 官方说明允许用自己的订阅登录未修改的 Claude Code 无头运行；和交互使用共用订阅额度
+# ======================================================================
+CLAUDE_REASON=""
+claude_available() {
+  CLAUDE_REASON=""
+  [ -n "$CLAUDE_BIN" ] || { CLAUDE_REASON="找不到 claude 命令（可设 COUNCIL_CLAUDE_BIN）"; return 1; }
+  sandbox_ok || { CLAUDE_REASON="系统沙箱 sandbox-exec 不可用，不能自动运行 claude"; return 1; }
+  return 0
+}
+claude_settings_json() { # → 当次 --settings：关掉 Claude Code 自己的沙箱（外层已有，嵌套起不来），禁止写工作目录外
+  EXTRA=$CLAUDE_SETTINGS perl -MJSON::PP -e '
+    my $s = { sandbox => { enabled => JSON::PP::false },
+              permissions => { blockWritesOutsideWorkingDirectories => JSON::PP::true } };
+    if (length $ENV{EXTRA}) {
+      my $e = eval { JSON::PP->new->utf8(0)->decode($ENV{EXTRA}) };
+      die "COUNCIL_CLAUDE_SETTINGS 不是合法的 JSON 对象\n" unless ref $e eq "HASH";
+      for my $k (keys %$e) {
+        if (ref $e->{$k} eq "HASH" && ref $s->{$k} eq "HASH") { $s->{$k}{$_} = $e->{$k}{$_} for keys %{ $e->{$k} } }
+        else { $s->{$k} = $e->{$k} }
+      }
+    }
+    print JSON::PP->new->utf8(0)->canonical->encode($s);'
+}
+PERL_CLAUDE_JSON='
+use strict; use JSON::PP;
+my ($in, $out) = @ARGV;
+open my $h, "<", $in or do { print STDERR "[council] 没有 claude 输出\n"; exit 1 };
+local $/; my $raw = <$h>; $raw = "" unless defined $raw;
+my $j = eval { JSON::PP->new->utf8(0)->decode($raw) };
+if (!$j) { for my $l (reverse split /\n/, $raw) { next unless $l =~ /^\s*\{/; $j = eval { JSON::PP->new->utf8(0)->decode($l) }; last if $j } }
+if (ref $j ne "HASH") { print STDERR "[council] claude 输出不是 JSON\n"; exit 1 }
+my $r = defined $j->{result} ? $j->{result} : "";
+if ($j->{is_error}) { print STDERR "[council] claude is_error=true：", substr($r, 0, 300), "\n"; exit 1 }
+if ($r !~ /\S/) { print STDERR "[council] claude 回复为空\n"; exit 1 }
+open my $o, ">", $out or die; print $o $r; print $o "\n" unless $r =~ /\n\z/; close $o;
+'
+# run_claude <用途 code|review|design> <超时> <工作目录> <prompt 文件> <输出> <日志> <可写目录（空 = 只读）>
+# 退出码：0 成功；124 超时；87 系统沙箱不可用；88 没给出有效结果
+run_claude() {
+  local use=$1 t=$2 dir=$3 pf=$4 out=$5 log=$6 wdir=$7 rc model settings prof json
+  prof="$log.sb"; json="$log.json"
+  : >> "$log"
+  agy_profile "$prof" "$wdir" claude
+  if ! "$SANDBOX_BIN" -f "$prof" /usr/bin/true >/dev/null 2>&1; then
+    echo "[council] sandbox-exec 不可用，拒绝在没有系统沙箱的情况下运行 claude" >> "$log"; return 87
+  fi
+  settings=$(claude_settings_json 2>>"$log") || return 88
+  if [ "$use" = design ]; then model=$CLAUDE_DESIGN_MODEL; else model=$CLAUDE_CODE_MODEL; fi
+  set -- "$CLAUDE_BIN" -p "$(cat "$pf")" --permission-mode dontAsk --output-format json --settings "$settings"
+  [ -n "$model" ] && set -- "$@" --model "$model"
+  [ -n "$CLAUDE_EFFORT" ] && set -- "$@" --effort "$CLAUDE_EFFORT"
+  # 只放行需要的工具；写代码时才给 Edit / Write 和任务单的测试命令
+  set -- "$@" --allowedTools Read Glob Grep "Bash(git status *)" "Bash(git diff *)" "Bash(git log *)" "Bash(git show *)"
+  if [ "$use" = code ]; then
+    set -- "$@" Edit MultiEdit Write
+    [ -n "${T_TEST:-}" ] && set -- "$@" "Bash($T_TEST)"
+  fi
+  rm -f "$out"
+  # shellcheck disable=SC2086
+  ( cd "$dir" && unset ANTHROPIC_API_KEY && export GIT_OPTIONAL_LOCKS=0 COUNCIL_SANDBOX=1 COUNCIL_AGY_SANDBOX=1 \
+      && run_to "$t" /dev/null "$json" "$log" "$SANDBOX_BIN" -f "$prof" "$@" $CLAUDE_ARGS )
+  rc=$?
+  [ "$rc" = 0 ] || { [ -s "$json" ] && perl -e "$PERL_CLAUDE_JSON" "$json" /dev/null 2>> "$log"; return "$rc"; }
+  perl -e "$PERL_CLAUDE_JSON" "$json" "$out" 2>> "$log" || return 88
+  return 0
+}
+# 主线程和执行者各自不同；审查、会审跳过它们
+worker_available() { # <codex|agy|claude> → 0/1，原因放 WORKER_REASON
+  WORKER_REASON=""
+  case "$1" in
+    codex) [ -n "$CODEX_BIN" ] || { WORKER_REASON="找不到 codex 命令"; return 1; } ;;
+    agy) agy_available || { WORKER_REASON=$AGY_REASON; return 1; } ;;
+    claude) claude_available || { WORKER_REASON=$CLAUDE_REASON; return 1; } ;;
+    *) WORKER_REASON="不支持（可选 codex / agy / claude）"; return 1 ;;
   esac
 }
 
@@ -682,9 +775,11 @@ build_task_prompt() { # <agent>
 3. 完成后运行任务单 test 字段的测试命令${T_TEST:+：$T_TEST}，修到通过为止；确实无法通过时在报告里说明。
 4. 你最后的回复就是本轮报告。第一行写"任务 $ID 第 $ROUND 轮"，然后写：改了什么、测试结果、未解决的问题、对契约的疑问。
 EOF
-  if [ "$agent" = agy ]; then
-    echo "   同时把同样的报告写入 .council-task/agy-report-r$ROUND.md。这是无头调用，不会有人回答你的问题，不要等待确认。"
-    echo "5. 运行环境：你已经在系统沙箱里，只能写当前 worktree。运行命令时不要再用终端沙箱（BypassSandbox: true），否则会报 sandbox_apply: Operation not permitted。"
+  if [ "$agent" != codex ]; then
+    echo "   这是无头调用，不会有人回答你的问题，不要等待确认；遇到问题写进报告后结束。"
+    [ "$agent" = agy ] && echo "   同时把同样的报告写入 .council-task/agy-report-r$ROUND.md。"
+    echo "5. 运行环境：你已经在系统沙箱里，只能写当前 worktree；不要使用子 agent，不要新建 worktree。"
+    [ "$agent" = agy ] && echo "   运行命令时不要再用终端沙箱（BypassSandbox: true），否则会报 sandbox_apply: Operation not permitted。"
     echo "   只有这些命令会被允许：${T_TEST:+测试命令 \`$T_TEST\`（必须原样运行，不要加参数或改写）、}git status、git diff、git log、git show。读文件请用读文件工具。"
   fi
   if [ "$ROUND" -gt 1 ] && [ -f "$TASK_DIR/feedback-r$prev.md" ]; then
@@ -702,7 +797,10 @@ EOF
 }
 
 cmd_task() {
-  [ $# -ge 2 ] || die "用法：council.sh task codex|agy <任务>"
+  local bg=0 a args=()
+  for a in "$@"; do if [ "$a" = --bg ]; then bg=1; else args+=("$a"); fi; done
+  [ ${#args[@]} -ge 2 ] || die "用法：council.sh task codex|agy|claude <任务> [--bg]"
+  set -- "${args[@]}"
   local agent=$1; shift
   need_git; load_config
   case "$agent" in
@@ -710,10 +808,11 @@ cmd_task() {
     agy)
       [ "$AGY_MODE" != relay ] || die "接力模式下 agy 不能自动运行；请用 council.sh prepare agy <任务>"
       agy_available || die "不能自动运行 agy：$AGY_REASON。可以用 council.sh prepare agy <任务> 接力，或改派给 codex" ;;
-    claude) die "Claude 子线程用 Claude Code 原生子 agent（worktree 隔离），不经过 council.sh" ;;
-    *) die "未知执行者：$agent" ;;
+    claude) claude_available || die "不能自动运行 claude：$CLAUDE_REASON。可以改派给 codex 或 agy" ;;
+    *) die "未知执行者：$agent（可选 codex / agy / claude）" ;;
   esac
   load_task "$1"
+  [ "$bg" = 1 ] && start_bg task "$agent" "$1"
   acquire_lock "$TASK_DIR"
   dispatch_common "$agent"
   local t=${COUNCIL_TIMEOUT:-1800} pf="$TASK_DIR/.prompt-r$ROUND.md" rep="$agent-report-r$ROUND.md" rc
@@ -727,6 +826,9 @@ cmd_task() {
     [ "${COUNCIL_CODEX_NETWORK:-0}" = 1 ] && net="-c sandbox_workspace_write.network_access=true"
     # shellcheck disable=SC2086
     run_to "$t" "$pf" "$LOG" - "$CODEX_BIN" exec -s workspace-write -C "$WT" -o "$TASK_DIR/$rep" $net $(codex_model_args code) $CODEX_ARGS -
+    rc=$?
+  elif [ "$agent" = claude ]; then
+    run_claude code "$t" "$WT" "$pf" "$TASK_DIR/$rep" "$LOG" "$WT"
     rc=$?
   else
     run_agy code "$t" "$WT" "$pf" "$TASK_DIR/$rep" "$LOG" "$WT"
@@ -745,7 +847,7 @@ cmd_task() {
   sset "exit_code=$rc" "ended_at=$(now)"
   if [ "$rc" = 124 ]; then
     sset state=timeout "result=超时 ${t}s"; print_summary timeout "超时 ${t}s，进程组已结束；日志 $LOG"; return 1
-  elif [ "$agent" = agy ] && [ "$rc" != 0 ]; then
+  elif [ "$agent" != codex ] && [ "$rc" != 0 ]; then
     local why; why=$(agy_fail_reason "$rc")
     sset state=failed "result=$why"; print_summary failed "$why；日志 $LOG"
     grep -h 'auto-denied\|^\[council\]' "$LOG" 2>/dev/null | tail -n 3 | sed 's/^/    /'; return 1
@@ -838,6 +940,46 @@ cmd_finish() {
   collect_and_commit
 }
 
+
+# ======================================================================
+# 后台运行（--bg）与 wait：给没有后台任务机制的主线程用
+# ======================================================================
+start_bg() { # <子命令...>：在后台重新运行同一个命令（不带 --bg），立即返回
+  local log="$TASK_DIR/.bg.log" pid
+  [ -f "$TASK_DIR/.bg.pid" ] && kill -0 "$(cat "$TASK_DIR/.bg.pid")" 2>/dev/null \
+    && die "任务 $ID 已有后台命令在运行（pid $(cat "$TASK_DIR/.bg.pid")）；用 council.sh wait $ID 等它结束"
+  : > "$log"
+  nohup bash "$SELF" "$@" >> "$log" 2>&1 < /dev/null &
+  pid=$!
+  echo "$pid" > "$TASK_DIR/.bg.pid"
+  echo "已在后台运行：council.sh $*（pid $pid，输出写到 $log）"
+  echo "等结果：council.sh wait $ID"
+  exit 0
+}
+cmd_wait() {
+  [ $# -ge 1 ] || die "用法：council.sh wait <任务> [--timeout 秒]"
+  local arg=$1 limit=${COUNCIL_TIMEOUT:-1800} start pid
+  [ "${2:-}" = --timeout ] && limit=${3:-$limit}
+  need_git
+  resolve_task "$arg"
+  ID=$(basename "$TASK_DIR")
+  start=$(date +%s)
+  pid=$(cat "$TASK_DIR/.bg.pid" 2>/dev/null || true)
+  if [ -n "$pid" ]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      [ $(( $(date +%s) - start )) -ge $((limit + 300)) ] && die "等了 $((limit + 300))s 还没结束（pid $pid），稍后再运行 council.sh wait $ID"
+      sleep 3
+    done
+    rm -f "$TASK_DIR/.bg.pid"
+    [ -f "$TASK_DIR/.bg.log" ] && cat "$TASK_DIR/.bg.log"
+  else
+    echo "任务：$ID  执行者：$(sget agent)  轮次：$(sget round)"
+    echo "状态：$(sget state)${TASK_DIR:+}"
+    [ -e "$TASK_DIR/report-latest.md" ] && echo "报告：$TASK_DIR/report-latest.md"
+  fi
+  case "$(sget state)" in failed|timeout|no-changes|out-of-scope|stale-report|review-pending) return 1 ;; esac
+  return 0
+}
 # ======================================================================
 # 命令：tasks
 # ======================================================================
@@ -909,8 +1051,10 @@ EOF
 }
 
 cmd_review_task() {
+  local bg=0; [ "${2:-}" = --bg ] && bg=1
   need_git; load_config
   load_task "$1"
+  [ "$bg" = 1 ] && start_bg review --task "$1"
   acquire_lock "$TASK_DIR"
   load_snapshot
   local state agent base head
@@ -935,11 +1079,12 @@ cmd_review_task() {
 
   local auto="" a
   for a in $AGENTS; do
-    [ "$a" = "$agent" ] && continue
+    [ "$a" = "$agent" ] && continue           # 不审自己写的代码
+    [ -n "$MAIN" ] && [ "$a" = "$MAIN" ] && continue   # 主线程自己会审，不重复调用
     case "$a" in
       codex) [ -n "$CODEX_BIN" ] && auto="$auto codex" || warn "找不到 codex 命令，跳过" ;;
       agy) if agy_available; then auto="$auto agy"; elif [ "$AGY_MODE" != relay ]; then warn "agy 跳过：$AGY_REASON"; fi ;;
-      claude) ;;
+      claude) if claude_available; then auto="$auto claude"; else warn "claude 跳过：$CLAUDE_REASON"; fi ;;
       *) warn "跳过不支持的审查者：$a" ;;
     esac
   done
@@ -950,13 +1095,13 @@ cmd_review_task() {
     cp "$p" "$WT/.council-task/review-prompt-r$ROUND.md"
     sset state=review-pending "pending_head=$head" "review="
     echo "任务：$ID  轮次：$ROUND"
-    echo "状态：review-pending（跳过执行者 $agent 后没有可自动调用的审查者；这不算审查通过）"
+    echo "状态：review-pending（跳过执行者 $agent${MAIN:+ 和主线程 $MAIN} 后没有可自动调用的审查者；这不算审查通过）"
     echo "审查提示：$p"
     if [ "$AGY_MODE" = relay ] && [ "$agent" != agy ]; then
       echo "交给 agy：在该任务的 worktree（$WT）里对 Antigravity 说：审查任务 $ID"
-      echo "agy 写完后再运行 council.sh review --task $ID 收回；或由 Claude 主线程自己审，合并时加 --self-reviewed"
+      echo "agy 写完后再运行 council.sh review --task $ID 收回；或由主线程自己审，合并时加 --self-reviewed"
     else
-      echo "由 Claude 主线程自己审，合并时加 --self-reviewed；另一个模型恢复可用后也可以重新运行 review --task"
+      echo "由主线程自己审，合并时加 --self-reviewed；另一个模型恢复可用后也可以重新运行 review --task"
     fi
     return 1
   fi
@@ -971,6 +1116,8 @@ cmd_review_task() {
       if [ "$a" = codex ]; then
         # shellcheck disable=SC2086
         run_to "$t" "$pf" "$log" - "$CODEX_BIN" exec -s read-only -C "$WT" -o "$out" $(codex_model_args code) $CODEX_ARGS -
+      elif [ "$a" = claude ]; then
+        run_claude review "$t" "$WT" "$pf" "$out" "$log" ""
       else
         run_agy review "$t" "$WT" "$pf" "$out" "$log" ""
       fi
@@ -1242,6 +1389,7 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
   [ "$IN_GIT" = 1 ] || skipgit="--skip-git-repo-check"
   for a in $AGENTS; do
     local out="$DIR/$a$SUFFIX.md" log="$DIR/.$a$SUFFIX.log"
+    if [ -n "$MAIN" ] && [ "$a" = "$MAIN" ]; then echo "跳过 $a：它是主线程，自己写意见"; continue; fi
     case "$a" in
       codex)
         [ -n "$CODEX_BIN" ] || { echo "跳过 codex：找不到命令"; continue; }
@@ -1273,7 +1421,13 @@ readonly_run() { # 并行调用各模型（只读），结果写到 $DIR/<模型
         local use=design; [ "$MODE" = review ] && use=review
         ( run_agy "$use" "$t" "$ROOT" "$prompt" "$out" "$log" ""; echo $? > "$log.status" ) &
         launched="$launched agy"; echo "已启动 agy（$AGY_MODE 模式，只读）" ;;
-      *) echo "跳过 $a：不支持（可选 codex / agy；Claude 由主线程自己参与）" ;;
+      claude)
+        if ! claude_available; then echo "跳过 claude：$CLAUDE_REASON"; continue; fi
+        rm -f "$out" "$log.status"
+        local cuse=design; [ "$MODE" = review ] && cuse=review
+        ( run_claude "$cuse" "$t" "$ROOT" "$prompt" "$out" "$log" ""; echo $? > "$log.status" ) &
+        launched="$launched claude"; echo "已启动 claude（只读）" ;;
+      *) echo "跳过 $a：不支持（可选 codex / agy / claude）" ;;
     esac
   done
   if [ -z "$launched" ]; then
@@ -1459,6 +1613,13 @@ cmd_doctor() {
       done
     else doc_line "$(doc_sev agy)" "agy 登录" "agy models 失败：可能没登录，交互式运行一次 agy 完成登录"; fi
   fi
+  # Claude Code：当执行者 / 审查者时用 claude -p，用你自己的订阅登录
+  if [ -z "$CLAUDE_BIN" ]; then doc_line "$(doc_sev claude)" claude "找不到 claude 命令（可设 COUNCIL_CLAUDE_BIN）"
+  else
+    doc_run "$tmp/clv" "$CLAUDE_BIN" --version
+    doc_line ok claude "$(head -1 "$tmp/clv") · $CLAUDE_BIN · 模型 ${CLAUDE_CODE_MODEL:-默认}"
+    [ -n "${ANTHROPIC_API_KEY:-}" ] && doc_line warn "claude 认证" "环境里有 ANTHROPIC_API_KEY；council 调用 claude 时会去掉它，改用你的订阅登录"
+  fi
   if [ "$AGY_MODE" = relay ]; then doc_line ok "系统沙箱" "接力模式不需要"
   elif sandbox_ok; then doc_line ok "系统沙箱" "$SANDBOX_BIN"
   else doc_line "$(doc_sev agy)" "系统沙箱" "sandbox-exec 不可用，agy 不能自动运行"; fi
@@ -1484,12 +1645,13 @@ case "$CMD" in
   prepare)  cmd_prepare "$@" ;;
   finish)   cmd_finish "$@" ;;
   tasks)    cmd_tasks ;;
+  wait)     cmd_wait "$@" ;;
   merge)    cmd_merge "$@" ;;
   clean)    cmd_clean "$@" ;;
   review)
     if [ "${1:-}" = --task ]; then
       [ $# -ge 2 ] || die "用法：council.sh review --task <任务>"
-      cmd_review_task "$2"
+      cmd_review_task "$2" "${3:-}"
     else
       cmd_review_tree "$@"
     fi ;;
@@ -1498,7 +1660,7 @@ case "$CMD" in
   __agy-profile)  # 内部：生成 agy 的系统沙箱配置（测试用）<输出> <可写目录或空>
     [ $# -ge 1 ] || die "用法：council.sh __agy-profile <输出> [可写目录]"
     [ "$IN_GIT" = 1 ] && load_config
-    agy_profile "$1" "${2:-}" ;;
+    agy_profile "$1" "${2:-}" "${3:-agy}" ;;
   -h|--help|help) usage ;;
   *) die "未知命令：$CMD" ;;
 esac

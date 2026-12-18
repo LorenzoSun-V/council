@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 模拟 Claude Code CLI（claude -p，被 council 当作执行者或审查者调用）。
+#   MOCK_STATE           状态目录
+#   MOCK_CLAUDE_ACTION   在当前目录执行的 bash 片段（模拟改代码）
+#   MOCK_CLAUDE_REPORT   最终回复（JSON 的 result）
+#   MOCK_CLAUDE_IS_ERROR 设为 1 时 is_error=true
+#   MOCK_CLAUDE_EXIT     退出码
+set -u
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+mkdir -p "$state"
+{ printf 'claude'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$state/calls.log"
+{ echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:+set}"; echo "PWD=$PWD"; echo "COUNCIL_SANDBOX=${COUNCIL_SANDBOX:-}"; echo "COUNCIL_AGY_SANDBOX=${COUNCIL_AGY_SANDBOX:-}"; } > "$state/claude-env.txt"
+prompt="" fmt=text settings="" model="" mode="" tools=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--print) prompt=$2; shift 2 ;;
+    --output-format) fmt=$2; shift 2 ;;
+    --settings) settings=$2; shift 2 ;;
+    --model) model=$2; shift 2 ;;
+    --permission-mode) mode=$2; shift 2 ;;
+    --allowedTools|--allowed-tools)
+      shift
+      while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do tools="$tools[$1]"; shift; done ;;
+    --effort|--max-turns|--add-dir) shift 2 ;;
+    *) shift ;;
+  esac
+done
+n=$(( $(cat "$state/claude.count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$state/claude.count"
+printf '%s' "$prompt" > "$state/claude-prompt-last.txt"
+printf '%s' "$settings" > "$state/claude-settings-last.json"
+printf '%s' "$tools" > "$state/claude-tools-last.txt"
+echo "$model" > "$state/claude-model-last.txt"
+echo "$mode" > "$state/claude-mode-last.txt"
+if [ -n "${MOCK_CLAUDE_ACTION:-}" ]; then
+  eval "$MOCK_CLAUDE_ACTION"
+fi
+report=${MOCK_CLAUDE_REPORT-mock claude report}
+if [ "$fmt" = json ]; then
+  R=$report E=${MOCK_CLAUDE_IS_ERROR:-0} perl -MJSON::PP -e '
+    print JSON::PP->new->utf8(0)->encode({type => "result", subtype => "success",
+      is_error => ($ENV{E} eq "1" ? JSON::PP::true : JSON::PP::false), result => $ENV{R}}), "\n"'
+else
+  printf '%s\n' "$report"
+fi
+exit "${MOCK_CLAUDE_EXIT:-0}"

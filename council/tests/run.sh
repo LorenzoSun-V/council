@@ -8,7 +8,7 @@ set -u
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
 COUNCIL="$(cd "$TESTS_DIR/.." && pwd)/council.sh"
 MOCKS="$TESTS_DIR/mock"
-chmod +x "$MOCKS/codex" "$MOCKS/agy" "$MOCKS/sandbox-exec"
+chmod +x "$MOCKS/codex" "$MOCKS/agy" "$MOCKS/sandbox-exec" "$MOCKS/claude"
 TMPROOT=${TMPDIR:-/tmp}; TMPROOT=${TMPROOT%/}   # macOS 的 TMPDIR 以 / 结尾，拼出来会带 //
 ROOT_TMP=$(mktemp -d "$TMPROOT/council-tests.XXXXXX")
 REAL_HOME=$HOME
@@ -21,7 +21,9 @@ export GIT_AUTHOR_NAME=tester GIT_AUTHOR_EMAIL=tester@example.com
 export GIT_COMMITTER_NAME=tester GIT_COMMITTER_EMAIL=tester@example.com
 export GIT_CONFIG_NOSYSTEM=1
 export PATH="$MOCKS:$PATH"
-export COUNCIL_CODEX_BIN="$MOCKS/codex" COUNCIL_AGY_BIN="$MOCKS/agy" COUNCIL_SANDBOX_BIN="$MOCKS/sandbox-exec"
+export COUNCIL_CODEX_BIN="$MOCKS/codex" COUNCIL_AGY_BIN="$MOCKS/agy" COUNCIL_SANDBOX_BIN="$MOCKS/sandbox-exec" COUNCIL_CLAUDE_BIN="$MOCKS/claude"
+# 旧测试按“codex agy 互审”写断言；用到 claude 审查的测试自己设 COUNCIL_AGENTS
+export COUNCIL_AGENTS="codex agy"
 REAL_SANDBOX=""; [ -x /usr/bin/sandbox-exec ] && REAL_SANDBOX=/usr/bin/sandbox-exec   # 不能用 command -v：PATH 里排在前面的是模拟的
 
 # ---------------- 断言与工具 ----------------
@@ -56,7 +58,7 @@ setup() {
   export HOME="$T/home"; mkdir -p "$HOME"
   export COUNCIL_WORKTREE_ROOT="$T/worktrees"
   export MOCK_STATE="$T/mock"; mkdir -p "$MOCK_STATE"
-  unset MOCK_CODEX_ACTION MOCK_CODEX_REPORT MOCK_CODEX_EXIT MOCK_AGY_ACTION MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE MOCK_AGY_EXIT MOCK_AGY_STATUS MOCK_SANDBOX_FAIL
+  unset MOCK_CODEX_ACTION MOCK_CODEX_REPORT MOCK_CODEX_EXIT MOCK_AGY_ACTION MOCK_AGY_REPORT MOCK_AGY_AUTH_LINE MOCK_AGY_EXIT MOCK_AGY_STATUS MOCK_SANDBOX_FAIL MOCK_CLAUDE_ACTION MOCK_CLAUDE_REPORT MOCK_CLAUDE_IS_ERROR MOCK_CLAUDE_EXIT COUNCIL_MAIN
   REPO="$T/repo"; mkdir -p "$REPO"
   (
     cd "$REPO" || exit 1
@@ -983,6 +985,103 @@ t_orca_agy_wrapper_real_sandbox() {
   assert_file "$X/proj/inside.txt"
   assert_no_file "$X/outside.txt"
   assert_no_file "$X/proj2.txt"
+}
+
+# ---------------- v3.3：模型不限（Claude 执行者、主线程可换、后台派活） ----------------
+claude_calls() { cat "$MOCK_STATE/calls.log" 2>/dev/null | awk '/^claude/{n++} END{print n+0}'; }
+
+t_claude_task() {
+  setup
+  mk_task cl agy 'python3 -m unittest discover -s tests -q' web/src/login/
+  sed -i '' 's/^agent: agy /agent: claude /' "$(tdir cl)/task.md"
+  local d; d=$(tdir cl)
+  export MOCK_CLAUDE_ACTION='echo n > web/src/login/n.js' MOCK_CLAUDE_REPORT='任务 cl 第 1 轮 完成'
+  ANTHROPIC_API_KEY=should-not-leak c task claude .council/tasks/cl
+  assert_rc 0; assert_eq "$(st "$d" state)" finished
+  assert_eq "$(cat "$d/report-latest.md")" "任务 cl 第 1 轮 完成"
+  local w wr h; w=$(wt cl); wr=$(cd "$w" && pwd -P); h=$(cd "$HOME" && pwd -P)
+  # 外层系统沙箱包着 claude；只放行这个 worktree 和 Claude Code 自己的状态目录
+  grep -qF "[$MOCKS/claude] [-p]" "$MOCK_STATE/sandbox.log" || fail "claude 应在 sandbox-exec 里运行"
+  local sb="$MOCK_STATE/sandbox-last.sb"
+  assert_contains "$sb" "(subpath \"$wr\")"
+  assert_contains "$sb" "(subpath \"$h/.claude\")"
+  assert_contains "$sb" "\"$h/.claude/settings.json\""
+  assert_contains "$sb" '(deny file-write*)'
+  # 参数：只放行需要的工具，不问就拒；关掉 Claude Code 自己的沙箱，禁止写工作目录外
+  assert_eq "$(cat "$MOCK_STATE/claude-mode-last.txt")" dontAsk
+  local tools; tools=$(cat "$MOCK_STATE/claude-tools-last.txt")
+  case "$tools" in *"[Edit]"*"[Write]"*) ;; *) fail "写代码时应放行 Edit 和 Write：$tools" ;; esac
+  case "$tools" in *"[Bash(python3 -m unittest discover -s tests -q)]"*) ;; *) fail "应放行测试命令：$tools" ;; esac
+  case "$tools" in *"[Bash]"*) fail "不应放行全部 Bash" ;; esac
+  assert_contains "$MOCK_STATE/claude-settings-last.json" '"blockWritesOutsideWorkingDirectories":true'
+  assert_contains "$MOCK_STATE/claude-settings-last.json" '"enabled":false'
+  assert_contains "$MOCK_STATE/claude-env.txt" "ANTHROPIC_API_KEY="
+  assert_not_contains "$MOCK_STATE/claude-env.txt" "ANTHROPIC_API_KEY=set"
+  assert_contains "$MOCK_STATE/claude-env.txt" "COUNCIL_SANDBOX=1"
+  assert_contains "$MOCK_STATE/claude-env.txt" "PWD=$w"
+  assert_eq "$(cat "$MOCK_STATE/claude-model-last.txt")" claude-opus-5-5
+  assert_not_contains "$MOCK_STATE/calls.log" 'dangerously'
+  assert_contains "$MOCK_STATE/claude-prompt-last.txt" "无头调用"
+  # 出错 → failed，不提交
+  printf '再改\n' > "$d/feedback-r1.md"
+  export MOCK_CLAUDE_IS_ERROR=1
+  c task claude .council/tasks/cl
+  assert_rc 1; assert_eq "$(st "$d" state)" failed
+  # 系统沙箱不可用 → 拒绝派活
+  MOCK_SANDBOX_FAIL=1 c task claude .council/tasks/cl
+  assert_rc 2; assert_out "sandbox-exec"
+}
+
+t_reviewers_skip_executor_and_main() {
+  setup
+  export COUNCIL_AGENTS="codex agy claude"
+  mk_task rm codex '' web/src/login/
+  local d; d=$(tdir rm)
+  export MOCK_CODEX_ACTION='echo n > web/src/login/n.js' MOCK_CLAUDE_REPORT='claude：未发现问题'
+  c task codex .council/tasks/rm; assert_rc 0
+  # 主线程是 agy：跳过执行者 codex 和主线程 agy，只剩 claude
+  COUNCIL_MAIN=agy c review --task .council/tasks/rm
+  assert_rc 0; assert_eq "$(st "$d" review)" claude
+  assert_eq "$(agy_calls)" 0 "主线程不应被自动调用来审查"
+  assert_eq "$(cat "$d/review-r1-claude.md")" "claude：未发现问题"
+  # 只读：沙箱不放行 worktree，不给 Edit/Write
+  assert_not_contains "$MOCK_STATE/sandbox-last.sb" "(subpath \"$(cd "$(wt rm)" && pwd -P)\")"
+  case "$(cat "$MOCK_STATE/claude-tools-last.txt")" in *"[Edit]"*|*"[Write]"*) fail "审查不应放行写工具" ;; esac
+  # 主线程是 claude、执行者是 codex：由 agy 审
+  printf 'x\n' > "$d/feedback-r1.md"
+  export MOCK_CODEX_ACTION='echo m > web/src/login/n.js'
+  c task codex .council/tasks/rm; assert_rc 0
+  COUNCIL_MAIN=claude c review --task .council/tasks/rm
+  assert_rc 0; assert_eq "$(st "$d" review)" agy
+  # 会审也跳过主线程
+  mkdir -p "$REPO/.council/dm"; printf 'brief\n' > "$REPO/.council/dm/brief.md"
+  local n0; n0=$(claude_calls)
+  COUNCIL_MAIN=claude c design .council/dm
+  assert_rc 0; assert_eq "$(claude_calls)" "$n0" "会审不应调用主线程本人"
+  assert_file "$REPO/.council/dm/codex.md"; assert_file "$REPO/.council/dm/agy.md"
+}
+
+t_bg_and_wait() {
+  setup
+  mk_task bg codex 'test -f web/src/login/b.js' web/src/login/
+  local d; d=$(tdir bg)
+  export MOCK_CODEX_ACTION='sleep 2; echo b > web/src/login/b.js'
+  local t0; t0=$(date +%s)
+  c task codex .council/tasks/bg --bg
+  assert_rc 0; assert_out "council.sh wait"
+  [ $(( $(date +%s) - t0 )) -lt 2 ] || fail "--bg 应立即返回"
+  c wait .council/tasks/bg
+  assert_rc 0; assert_out "状态：finished"
+  assert_eq "$(st "$d" state)" finished
+  # 审查也能后台运行
+  export MOCK_AGY_REPORT='agy：未发现问题'
+  c review --task .council/tasks/bg --bg
+  assert_rc 0
+  c wait .council/tasks/bg
+  assert_rc 0; assert_out "reviewed"
+  # 没有在后台运行的任务：wait 直接报当前状态
+  c wait .council/tasks/bg
+  assert_rc 0; assert_out "reviewed"
 }
 
 # ---------------- 运行 ----------------

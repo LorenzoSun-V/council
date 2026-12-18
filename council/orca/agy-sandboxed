@@ -50,5 +50,5 @@ if ! "$SBX" -p "$profile" /usr/bin/true >/dev/null 2>&1; then
   die "系统沙箱 sandbox-exec 不可用，拒绝在没有沙箱的情况下启动 agy"
 fi
 
-export COUNCIL_AGY_SANDBOX=1 GIT_OPTIONAL_LOCKS=0
+export COUNCIL_SANDBOX=1 COUNCIL_AGY_SANDBOX=1 GIT_OPTIONAL_LOCKS=0
 exec "$SBX" -p "$profile" "$AGY" "$@"
